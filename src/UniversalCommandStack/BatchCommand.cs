@@ -36,7 +36,10 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
         Run(forward: true, Step.Redo);
     }
 
-    /// <summary>Applies every child from first to last. Synchronous children run inline.</summary>
+    /// <summary>
+    /// Applies every child from first to last.
+    /// After a child actually suspends, the next child resumes on the caller <see cref="SynchronizationContext"/> when one was current.
+    /// </summary>
     public ValueTask DoAsync(CancellationToken cancellationToken)
     {
         if (!IsAsynchronous)
@@ -113,21 +116,21 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
             {
                 for (; completed < _children.Length; completed++)
                 {
-                    await _children[completed].InvokeAsync(step, cancellationToken).ConfigureAwait(false);
+                    await _children[completed].InvokeAsync(step, cancellationToken);
                 }
             }
             else
             {
                 for (var index = _children.Length - 1; index >= 0; index--)
                 {
-                    await _children[index].InvokeAsync(step, cancellationToken).ConfigureAwait(false);
+                    await _children[index].InvokeAsync(step, cancellationToken);
                     completed++;
                 }
             }
         }
         catch (Exception exception)
         {
-            await CompensateAsync(forward, completed, Compensation(step), exception).ConfigureAwait(false);
+            await CompensateAsync(forward, completed, Compensation(step), exception);
             throw;
         }
     }
@@ -182,7 +185,7 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
             {
                 try
                 {
-                    await _children[index].InvokeAsync(step, CancellationToken.None).ConfigureAwait(false);
+                    await _children[index].InvokeAsync(step, CancellationToken.None);
                 }
                 catch (Exception exception)
                 {
@@ -198,7 +201,7 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
             {
                 try
                 {
-                    await _children[index].InvokeAsync(step, CancellationToken.None).ConfigureAwait(false);
+                    await _children[index].InvokeAsync(step, CancellationToken.None);
                 }
                 catch (Exception exception)
                 {

@@ -47,6 +47,8 @@ await stack.RedoAsync(cancellationToken);
 
 `Execute` calls `Do` on the calling thread and returns after `Do` returns. `ExecuteAsync` awaits `DoAsync`. If that `ValueTask` is already complete, `ExecuteAsync` finishes before it returns. If it is incomplete, `ExecuteAsync` returns an incomplete `ValueTask` and the stack stays busy until the command finishes. The library does not call `Task.Run` and it does not block on the incomplete task.
 
+If the caller has a `SynchronizationContext`, the stack resumes on it after a real suspension. That includes the next batch child, batch compensation, the history update, and `CommandExecuted`. If the caller has no context, the stack does not create one. Work after a real suspension is not in the same frame. Pump the context.
+
 `UndoAsync` and `RedoAsync` run a synchronous history entry inline. `Undo` and `Redo` throw `CommandStackException` with `Kind` `SynchronousOperationRequiresAsync` when the next entry was stored by `ExecuteAsync`.
 
 ## Batch

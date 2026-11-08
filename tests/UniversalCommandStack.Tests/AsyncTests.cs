@@ -113,40 +113,6 @@ public sealed class AsyncTests
     }
 
     [Fact(Timeout = 5000)]
-    public async Task Library_continuation_does_not_post_to_the_caller_context()
-    {
-        var stack = new CommandStack();
-        var gate = NewGate();
-        var context = new RecordingContext();
-        var previous = SynchronizationContext.Current;
-        SynchronizationContext.SetSynchronizationContext(context);
-        try
-        {
-            var pending = stack.ExecuteAsync(new GateCommand(gate));
-            Assert.False(pending.IsCompleted);
-            var done = NewGate();
-            var postsWhenCommandFinished = -1;
-            SynchronizationContext.SetSynchronizationContext(null);
-            pending.GetAwaiter().OnCompleted(() =>
-            {
-                postsWhenCommandFinished = context.Posts;
-                done.TrySetResult(true);
-            });
-            SynchronizationContext.SetSynchronizationContext(context);
-            gate.SetResult(true);
-            await WaitWithoutCapturing(done.Task);
-            Assert.True(pending.IsCompletedSuccessfully);
-            Assert.Equal(0, postsWhenCommandFinished);
-            Assert.Equal(1, stack.UndoCount);
-            Assert.False(stack.IsBusy);
-        }
-        finally
-        {
-            SynchronizationContext.SetSynchronizationContext(previous);
-        }
-    }
-
-    [Fact(Timeout = 5000)]
     public async Task Cancellation_before_start_and_during_do_leaves_history_unchanged()
     {
         var journal = new Journal();
@@ -246,11 +212,6 @@ public sealed class AsyncTests
     private static TaskCompletionSource<bool> NewGate()
     {
         return new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-    }
-
-    private static async Task WaitWithoutCapturing(Task task)
-    {
-        await task.ConfigureAwait(false);
     }
 
     private sealed class ThreadProbe : ISyncCommand

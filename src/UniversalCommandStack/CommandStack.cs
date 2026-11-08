@@ -49,7 +49,9 @@ public sealed class CommandStack
 
     /// <summary>
     /// Runs an asynchronous command. A completed <see cref="ValueTask"/> finishes inline.
-    /// An incomplete task keeps the gate until it finishes. Continuations do not capture the caller synchronization context.
+    /// An incomplete task keeps the gate until it finishes.
+    /// After that suspension, work resumes on the caller <see cref="SynchronizationContext"/> when one was current.
+    /// The stack does not install a context when the caller has none.
     /// </summary>
     public ValueTask ExecuteAsync(IAsyncCommand command, CancellationToken cancellationToken = default)
     {
@@ -203,7 +205,7 @@ public sealed class CommandStack
     {
         try
         {
-            await task.ConfigureAwait(false);
+            await task;
             commit();
             Raise(CommandExecuted, command, operation);
         }

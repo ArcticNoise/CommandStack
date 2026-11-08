@@ -16,5 +16,14 @@ jobs:
             10.0.x
       - name: Test and collect coverage
         run: dotnet test UniversalCommandStack.sln -c Release --settings coverlet.runsettings --collect:"XPlat Code Coverage" --results-directory coverage
+      - name: Upload coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage/**/coverage.cobertura.xml
+          if-no-files-found: error
+      - name: Enforce coverage floor
+        run: python3 scripts/coverage-summary.py --min-line-rate 0.98 --min-branch-rate 0.95 coverage
       - name: Build benchmarks
         run: dotnet build benchmarks/UniversalCommandStack.Benchmarks/UniversalCommandStack.Benchmarks.csproj -c Release

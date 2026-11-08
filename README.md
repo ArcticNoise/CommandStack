@@ -37,7 +37,9 @@ stack.Redo();
 
 ## Run an asynchronous command
 
-An asynchronous command implements `IAsyncCommand`. `ExecuteAsync`, `UndoAsync`, and `RedoAsync` await `DoAsync`, `UndoAsync`, and `RedoAsync`. A completed `ValueTask` finishes before the stack method returns. An incomplete task keeps the stack busy until it finishes. Continuations inside the stack use `ConfigureAwait(false)`. The stack does not resume on the caller synchronization context, and it does not block the caller while the task is incomplete.
+An asynchronous command implements `IAsyncCommand`. `ExecuteAsync`, `UndoAsync`, and `RedoAsync` await `DoAsync`, `UndoAsync`, and `RedoAsync`. A completed `ValueTask` finishes before the stack method returns. An incomplete task keeps the stack busy until it finishes. The stack does not block the caller while that task is incomplete, and it does not move the work with `Task.Run`.
+
+When the caller has a `SynchronizationContext`, the stack resumes on that context after a real suspension. The next batch child, batch compensation, the history update, and `CommandExecuted` run there. When the caller has no context, the stack does not create one. A real suspension does not finish in the same frame. The caller pumps the context.
 
 ```csharp
 var stack = new CommandStack();
@@ -131,11 +133,11 @@ Use the .NET 10 SDK. `global.json` rolls forward to the latest 10.x SDK installe
 
 ```bash
 dotnet test UniversalCommandStack.sln -c Release --settings coverlet.runsettings --collect:"XPlat Code Coverage" --results-directory coverage
-python3 scripts/coverage-summary.py coverage/<guid>/coverage.cobertura.xml
+python3 scripts/coverage-summary.py --min-line-rate 0.98 --min-branch-rate 0.95 coverage
 dotnet run -c Release --project benchmarks/UniversalCommandStack.Benchmarks
 ```
 
-`dotnet test` runs the `net8.0` and `net10.0` test assemblies. Coverage is collected for the `UniversalCommandStack` assembly. The benchmark project is a BenchmarkDotNet `ShortRun` with a memory diagnoser. It is not part of CI. CI builds it and runs the tests. See `.github/workflows/ci.yml`.
+`dotnet test` runs the `net8.0` and `net10.0` test assemblies. Coverage is collected for the `UniversalCommandStack` assembly. CI uploads those Cobertura reports and fails the job when a report is below the floor in `.github/workflows/ci.yml`. That floor is under the measured rate. It is not a claim that every line is covered. The benchmark project is a BenchmarkDotNet `ShortRun` with a memory diagnoser. CI builds it and does not run it.
 
 ## Limits
 

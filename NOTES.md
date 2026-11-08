@@ -32,7 +32,9 @@ A successful execute pushes one undo entry and clears redo. Undo moves that entr
 
 ## Synchronization context
 
-Stack awaits use `ConfigureAwait(false)`. A completed `ValueTask` is observed with `GetResult` on the caller and is not scheduled. The library does not call `Task.Run`, `Task.Wait`, or `.Result`. An incomplete operation returns an incomplete `ValueTask` and keeps the gate until `FinishAsync` exits.
+A completed `ValueTask` is observed with `GetResult` on the caller and is not scheduled. The library does not call `Task.Run`, `Task.Wait`, or `.Result`. An incomplete operation returns an incomplete `ValueTask` and keeps the gate until the continuation exits.
+
+Stack and batch awaits keep the caller `SynchronizationContext` when one is current. After a real suspension, the next batch child, batch compensation, the history update, and `CommandExecuted` resume on that context. The library does not install a context when the caller has none. A real suspension does not finish in the same frame. The caller pumps the context. This replaced the earlier `ConfigureAwait(false)` continuations, which ran a later synchronous child and `CommandExecuted` off a UI or game context.
 
 ## Designs considered
 
@@ -78,7 +80,9 @@ No caller queue, no merged commands, no branching history, no UI types, no backg
 
 ## Remaining issues
 
-`BatchCommand.Invoke` still has three defensive branches that the public tests do not reach. Line 261 throws if a synchronous invoke is attempted on an asynchronous child. Lines 277 and 296 throw if a `Step` value is outside `Do`, `Undo`, and `Redo`. Coverlet reports those lines at 0 hits. The `if (Asynchronous)` check on line 259 and the two switches on lines 264 and 291 are partial for the same reason. Removing them would turn an internal mistake into a wrong sync call or a silent skip. They stay, and they keep the coverage below 100 percent.
+`BatchCommand.Invoke` still has three defensive branches that the public tests do not reach. Line 264 throws if a synchronous invoke is attempted on an asynchronous child. Lines 280 and 299 throw if a `Step` value is outside `Do`, `Undo`, and `Redo`. Coverlet reports those lines at 0 hits. The `if (Asynchronous)` check on line 262 and the two switches on lines 267 and 294 are partial for the same reason. Removing them would turn an internal mistake into a wrong sync call or a silent skip. They stay, and they keep the coverage below 100 percent.
+
+CI uploads the Cobertura files and fails when line-rate is below 0.98 or branch-rate is below 0.95. Those floors sit under the measurement above. They are not a 100 percent claim.
 
 The benchmark is one ShortRun launch with three measured iterations. The history result has a 99.9 percent confidence interval whose half-width is about 35 percent of the mean. No profile was captured, so this note does not name a limiter and does not rank the library against another implementation. BenchmarkDotNet printed `Failed to set up high priority (Permission denied)` and continued at normal priority.
 
@@ -92,7 +96,7 @@ Command:
 dotnet test tests/UniversalCommandStack.Tests/UniversalCommandStack.Tests.csproj -c Release --settings coverlet.runsettings --collect:"XPlat Code Coverage" --results-directory coverage
 ```
 
-Result on 2026-11-08, SDK 10.0.403, both target frameworks. 55 passed, 0 failed, 0 skipped.
+Result on 2026-11-08, SDK 10.0.403, both target frameworks, after the synchronization-context change. 60 passed, 0 failed, 0 skipped.
 
 Both Cobertura reports matched.
 
