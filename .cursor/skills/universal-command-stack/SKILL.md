@@ -207,7 +207,7 @@ internal static class EventExample
 
 `Run` returns six entries. The execute entry in `CommandExecuted` sees `UndoCount` 1. If `CommandExecuting` throws, the command does not run and history stays unchanged. If `CommandExecuted` throws, the history update remains. Later handlers in the same event do not run.
 
-`CanUndo`, `CanRedo`, `UndoCount`, and `RedoCount` read published counts. They do not become false because `IsBusy` is true.
+`CanUndo`, `CanRedo`, `UndoCount`, and `RedoCount` reflect the published counts. A busy stack does not by itself clear them. During the first in-flight execute they are false because the count is still zero.
 
 ## BatchCommand
 
@@ -290,7 +290,7 @@ internal static class MixedBatchExample
 
 ## MaximumHistory
 
-Null `MaximumHistory` keeps every undo entry. A value below 1 throws `ArgumentOutOfRangeException`. The parameter name is `MaximumHistory`. After a successful execute, undo entries beyond the maximum are dropped from the oldest end. Their `Undo` methods are not called, so their changes stay. Redo entries are not counted. A successful execute still clears the redo branch before the trim. `CommandExecuted` sees the trimmed `UndoCount`. A failed execute does not trim and does not clear redo. Undo and redo do not trim. `Clear` drops both branches and does not call the commands.
+Null `MaximumHistory` keeps every undo entry. A value below 1 throws `ArgumentOutOfRangeException`. The parameter name is `MaximumHistory`. After a successful execute, undo entries beyond the maximum are dropped from the oldest end. Their `Undo` methods are not called, so their changes stay. Redo entries are not counted toward the trim, and undo and redo never push the redo count above the limit. A successful execute still clears the redo branch before the trim. `CommandExecuted` sees the trimmed `UndoCount`. A failed execute does not trim and does not clear redo. Undo and redo do not trim. `Clear` drops both branches and does not call the commands.
 
 ```csharp
 using System;

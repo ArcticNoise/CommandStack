@@ -133,7 +133,7 @@ public readonly struct CommandStackOptions
 
     /// <summary>
     /// Maximum number of undo entries retained after a successful execute.
-    /// Null keeps every undo entry. Redo entries are not counted.
+    /// Null keeps every undo entry. Redo entries are not counted toward the trim, and undo and redo never push the redo count above this limit.
     /// <see cref="CommandStack"/> rejects a value below 1.
     /// </summary>
     public int? MaximumHistory { get; init; }

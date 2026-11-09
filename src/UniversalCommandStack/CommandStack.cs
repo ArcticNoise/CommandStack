@@ -67,27 +67,37 @@ public sealed partial class CommandStack
     /// </summary>
     public event EventHandler<CommandEventArgs>? CommandExecuted;
 
-    /// <summary>True when <see cref="UndoCount"/> is greater than zero. The read does not take the gate and stays true while <see cref="IsBusy"/> is true.</summary>
+    /// <summary>
+    /// True when <see cref="UndoCount"/> is greater than zero.
+    /// The read does not take the gate. A busy stack does not by itself clear this value; it reflects the current undo count.
+    /// </summary>
     public bool CanUndo => Volatile.Read(ref _undoCount) > 0;
 
-    /// <summary>True when <see cref="RedoCount"/> is greater than zero. The read does not take the gate and stays true while <see cref="IsBusy"/> is true.</summary>
+    /// <summary>
+    /// True when <see cref="RedoCount"/> is greater than zero.
+    /// The read does not take the gate. A busy stack does not by itself clear this value; it reflects the current redo count.
+    /// </summary>
     public bool CanRedo => Volatile.Read(ref _redoCount) > 0;
 
     /// <summary>
-    /// True while an operation holds the gate, including a queued operation that has started and has not finished.
-    /// The flag stays true until the queue is empty. Reading it does not take the gate.
+    /// True while an operation holds the gate.
+    /// It stays true until the current operation and every accepted queued call have finished, including when <see cref="QueueWhenBusy"/> is false.
+    /// Reading it does not take the gate.
     /// </summary>
     public bool IsBusy => Volatile.Read(ref _gate) != 0;
 
     /// <summary>Number of commands that can be undone. The read does not take the gate. <see cref="CommandExecuted"/> sees the count after trimming.</summary>
     public int UndoCount => Volatile.Read(ref _undoCount);
 
-    /// <summary>Number of commands that can be redone. The read does not take the gate. Redo entries are not limited by <see cref="MaximumHistory"/>.</summary>
+    /// <summary>
+    /// Number of commands that can be redone. The read does not take the gate.
+    /// Redo entries are not counted toward the <see cref="MaximumHistory"/> trim, and undo and redo never push this count above that limit.
+    /// </summary>
     public int RedoCount => Volatile.Read(ref _redoCount);
 
     /// <summary>
     /// Undo entries kept after a successful execute, or null when every undo entry is kept.
-    /// The redo stack is not counted. Undo and redo do not drop entries.
+    /// Redo entries are not counted toward the trim. Undo and redo do not drop entries, and they never push the redo count above this limit.
     /// </summary>
     public int? MaximumHistory => _maximumHistory;
 
