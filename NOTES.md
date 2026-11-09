@@ -119,9 +119,11 @@ The drain now has one extra flag, `_again`. `Finish` sets it under the queue loc
 
 `Take` copied a cancellation registration, cleared the field, and the drain discarded the copy with `out _`. `Finish` then disposed the cleared field. The original registration stayed on the `CancellationTokenSource` and rooted the pending call, the command, and the stack, including a command the history limit had already dropped. The drain now disposes the registration outside the lock as soon as `Take` returns it.
 
-Queued tasks were completed with a default `TaskCompletionSource`. A `ContinueWith` that asked for `ExecuteSynchronously` then called `GetResult` on the next queued call ran on the drain thread and could deadlock. Those tasks are now created with `TaskCreationOptions.RunContinuationsAsynchronously`.
+Queued tasks were completed with a default `TaskCompletionSource`. A `ContinueWith` that asked for `ExecuteSynchronously`, attached to the first queued task, then called `GetResult` on a later task in the same signal batch. That continuation ran inside the first `TrySetResult`, before the later task was completed, and the wait never finished. Those tasks are created with `TaskCreationOptions.RunContinuationsAsynchronously`, so the continuation does not run on the drain thread. With the option removed, that test timed out after 5000 milliseconds on both `net8.0` and `net10.0`. The option was put back. That temporary edit was not committed.
 
-`BatchCommand` child dispatch used an `if` whose last branch was redo, so any other step value redid the child. Both switches now name `Do`, `Undo`, and `Redo`. An invalid asynchronous step throws `ArgumentOutOfRangeException` instead of redoing. The batch never produces that value. A test passes it so the switch is covered. Coverlet still reports one sequence point at the normal exit of that helper's `try`, the path where the invalid step does not throw. That path is not taken. Branch coverage of the assembly is 1. Line coverage is 596 of 597.
+`BatchCommand` child dispatch used an `if` whose last branch was redo, so any other step value redid the child. Both switches now name `Do`, `Undo`, and `Redo`, and any other value throws `ArgumentOutOfRangeException`. The batch never produces that value. The test calls the private switches through two internal methods and uses a recording command. It asserts the exception and that neither `Redo` nor `RedoAsync` ran.
+
+If `SynchronizationContext.Post` or `ThreadPool.UnsafeQueueUserWorkItem` threw after a call had been dequeued, `_draining` stayed true, the gate stayed held, and that call's task never completed. The hand-off now catches that exception. The call was not queued, so its task faults with the exception, the drain keeps going, and a later call still runs. When the queue is empty the gate is released. A context whose `Post` throws is the regression test.
 
 ## Allocation change
 
@@ -139,20 +141,20 @@ python3 scripts/coverage-summary.py --min-line-rate 0.99 --min-branch-rate 0.99 
 Result on 2026-11-10 (Asia/Singapore), SDK 10.0.403, both target frameworks. The test process printed:
 
 ```text
-Passed!  - Failed:     0, Passed:   100, Skipped:     0, Total:   100, Duration: 633 ms - UniversalCommandStack.Tests.dll (net8.0)
-Passed!  - Failed:     0, Passed:   100, Skipped:     0, Total:   100, Duration: 481 ms - UniversalCommandStack.Tests.dll (net10.0)
+Passed!  - Failed:     0, Passed:   102, Skipped:     0, Total:   102, Duration: 498 ms - UniversalCommandStack.Tests.dll (net8.0)
+Passed!  - Failed:     0, Passed:   102, Skipped:     0, Total:   102, Duration: 494 ms - UniversalCommandStack.Tests.dll (net10.0)
 ```
 
 Both Cobertura reports matched.
 
-- line-rate 0.9983
-- lines-covered 596
-- lines-valid 597
+- line-rate 0.9965
+- lines-covered 583
+- lines-valid 585
 - branch-rate 1
 - branches-covered 188
 - branches-valid 188
 
-The one uncovered line is the normal exit of the `try` in `BatchCommand.RejectInvalidStepForTests`. The invalid step always throws, so that exit is not taken. The floor checked by the command above is 0.99 lines and 0.99 branches. The script exited 0.
+The two uncovered lines are the normal exits of `InvokeSyncStepForTests` and `InvokeAsyncStepForTests`. Both calls throw `ArgumentOutOfRangeException`, so those exits are not taken. The floor checked by the command above is 0.99 lines and 0.99 branches. The script exited 0.
 
 ## Benchmarks
 

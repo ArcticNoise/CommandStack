@@ -264,14 +264,16 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
             {
                 case Step.Do:
                     command.Do();
-                    break;
+                    return;
                 case Step.Undo:
                     command.Undo();
-                    break;
+                    return;
                 case Step.Redo:
                     command.Redo();
-                    break;
+                    return;
             }
+
+            throw new ArgumentOutOfRangeException(nameof(step), step, "The batch step is not do, undo, or redo.");
         }
 
         public ValueTask InvokeAsync(Step step, CancellationToken cancellationToken)
@@ -305,68 +307,16 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
         Redo,
     }
 
-    /// <summary>
-    /// Runs the child switches with a step value that is not do, undo, or redo.
-    /// The batch never produces that value. The test uses it so the explicit switch
-    /// does not fall through to redo and the compiler-required path stays covered.
-    /// </summary>
-    internal static void RejectInvalidStepForTests()
+    /// <summary>Calls the synchronous child switch. Tests use a step value the batch itself never produces.</summary>
+    internal static void InvokeSyncStepForTests(ISyncCommand command, int step)
     {
-        var noop = new NoopSync();
-        noop.Do();
-        noop.Undo();
-        noop.Redo();
-        var child = Child.Sync(noop);
-        child.Invoke((Step)7);
-        var asyncNoop = new NoopAsync();
-        asyncNoop.DoAsync(CancellationToken.None);
-        asyncNoop.UndoAsync(CancellationToken.None);
-        asyncNoop.RedoAsync(CancellationToken.None);
-        var asynchronous = Child.Async(asyncNoop);
-        try
-        {
-            asynchronous.InvokeAsync((Step)7, CancellationToken.None);
-        }
-        catch (ArgumentOutOfRangeException)
-        {
-            return;
-        }
+        Child.Sync(command).Invoke((Step)step);
     }
 
-    private sealed class NoopAsync : IAsyncCommand
+    /// <summary>Calls the asynchronous child switch. Tests use a step value the batch itself never produces.</summary>
+    internal static void InvokeAsyncStepForTests(IAsyncCommand command, int step)
     {
-        public ValueTask DoAsync(CancellationToken cancellationToken)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            return default;
-        }
-
-        public ValueTask UndoAsync(CancellationToken cancellationToken)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            return default;
-        }
-
-        public ValueTask RedoAsync(CancellationToken cancellationToken)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            return default;
-        }
-    }
-
-    private sealed class NoopSync : ISyncCommand
-    {
-        public void Do()
-        {
-        }
-
-        public void Undo()
-        {
-        }
-
-        public void Redo()
-        {
-        }
+        Child.Async(command).InvokeAsync((Step)step, CancellationToken.None);
     }
 
     /// <summary>Collects child commands and copies them into one <see cref="BatchCommand"/>.</summary>

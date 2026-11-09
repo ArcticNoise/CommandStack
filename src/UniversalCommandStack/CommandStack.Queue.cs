@@ -20,7 +20,7 @@ public sealed partial class CommandStack
     /// A cancel that loses the race with dequeue finds the call already running and returns.
     /// The window is the lock release before the registration is disposed, so the test calls it directly.
     /// </summary>
-    internal static void IgnoreLateCancelForTests()
+    internal static CommandStack IgnoreLateCancelForTests()
     {
         var stack = new CommandStack(new CommandStackOptions { QueueWhenBusy = true });
         var queue = stack._queue!;
@@ -31,6 +31,7 @@ public sealed partial class CommandStack
         var pending = new Pending(PendingKind.Execute, noop, CancellationToken.None, null, stack);
         pending.State = PendingState.Running;
         queue.Cancel(pending);
+        return stack;
     }
 
     private sealed class NoopAsync : IAsyncCommand
@@ -209,21 +210,35 @@ public sealed partial class CommandStack
                 return HandOff();
             }
 
-            if (pending.Context is null)
+            try
             {
-                var scheduler = _scheduleOffContext;
-                if (scheduler is null)
+                if (pending.Context is null)
                 {
-                    ThreadPool.UnsafeQueueUserWorkItem(static state => RunOffContext(state), pending);
+                    var scheduler = _scheduleOffContext;
+                    if (scheduler is null)
+                    {
+                        ThreadPool.UnsafeQueueUserWorkItem(static state => RunOffContext(state), pending);
+                    }
+                    else
+                    {
+                        scheduler(static state => RunOffContext(state), pending);
+                    }
                 }
                 else
                 {
-                    scheduler(static state => RunOffContext(state), pending);
+                    pending.Context.Post(static state => RunOnContext(state), pending);
                 }
             }
-            else
+            catch (Exception exception)
             {
-                pending.Context.Post(static state => RunOnContext(state), pending);
+                // Post or the thread-pool queue threw, so the callback was not queued.
+                Finish(stack, pending, exception);
+                lock (_mutex)
+                {
+                    _again = false;
+                }
+
+                return true;
             }
 
             return HandOff();

@@ -744,16 +744,17 @@ public sealed class QueueTests
     {
         var stack = QueuedStack();
         var hold = Gate();
-        var pending = stack.ExecuteAsync(new GateCommand(hold));
-        var next = stack.ExecuteAsync(new InlineAsyncEdit(new Journal(), "next"));
+        var pendingHold = stack.ExecuteAsync(new GateCommand(hold));
+        var first = stack.ExecuteAsync(new InlineAsyncEdit(new Journal(), "first"));
+        var second = stack.ExecuteAsync(new InlineAsyncEdit(new Journal(), "second"));
         var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var continuation = pending.AsTask().ContinueWith(
+        var continuation = first.AsTask().ContinueWith(
             task =>
             {
                 try
                 {
                     task.GetAwaiter().GetResult();
-                    next.AsTask().GetAwaiter().GetResult();
+                    second.AsTask().GetAwaiter().GetResult();
                     done.TrySetResult(true);
                 }
                 catch (Exception exception)
@@ -766,17 +767,69 @@ public sealed class QueueTests
             TaskScheduler.Default);
 
         hold.SetResult(true);
+        await pendingHold;
         Assert.True(await done.Task);
+        await second;
         Assert.False(stack.IsBusy);
-        Assert.Equal(2, stack.UndoCount);
+        Assert.Equal(3, stack.UndoCount);
         GC.KeepAlive(continuation);
     }
 
     [Fact]
-    public void An_invalid_batch_step_does_not_redo_and_a_late_cancel_is_ignored()
+    public void An_invalid_batch_step_throws_and_does_not_redo()
     {
-        BatchCommand.RejectInvalidStepForTests();
-        CommandStack.IgnoreLateCancelForTests();
+        var recorder = new StepRecorder();
+
+        var syncError = Assert.Throws<ArgumentOutOfRangeException>(() => BatchCommand.InvokeSyncStepForTests(recorder, 7));
+        var asyncError = Assert.Throws<ArgumentOutOfRangeException>(() => BatchCommand.InvokeAsyncStepForTests(recorder, 7));
+
+        Assert.Equal("step", syncError.ParamName);
+        Assert.Equal("step", asyncError.ParamName);
+        Assert.Equal(0, recorder.RedoCalls);
+        Assert.Equal(0, recorder.RedoAsyncCalls);
+    }
+
+    [Fact]
+    public void A_late_cancel_leaves_the_stack_idle()
+    {
+        var stack = CommandStack.IgnoreLateCancelForTests();
+
+        Assert.False(stack.IsBusy);
+        Assert.Equal(0, stack.UndoCount);
+        Assert.Equal(0, stack.RedoCount);
+    }
+
+    [Fact(Timeout = 5000)]
+    public async Task A_throwing_post_faults_that_call_and_later_calls_still_run()
+    {
+        var previous = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(null);
+        try
+        {
+            var journal = new Journal();
+            var stack = QueuedStack();
+            var hold = Gate();
+            var pendingHold = stack.ExecuteAsync(new GateCommand(hold));
+            var throwing = new ThrowingPostContext();
+            SynchronizationContext.SetSynchronizationContext(throwing);
+            var pendingThrown = stack.ExecuteAsync(new InlineAsyncEdit(journal, "thrown"));
+            SynchronizationContext.SetSynchronizationContext(null);
+            var pendingLater = stack.ExecuteAsync(new InlineAsyncEdit(journal, "later"));
+
+            hold.SetResult(true);
+            await pendingHold;
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await pendingThrown);
+            await pendingLater;
+
+            Assert.Equal("post failed", error.Message);
+            Assert.Equal(new[] { "later:do" }, journal.Entries);
+            Assert.Equal(2, stack.UndoCount);
+            Assert.False(stack.IsBusy);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
     }
 
     [Fact]
@@ -1039,6 +1092,53 @@ public sealed class QueueTests
         private static TaskCompletionSource<int> NewWait()
         {
             return new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+    }
+
+    private sealed class StepRecorder : ISyncCommand, IAsyncCommand
+    {
+        public int RedoCalls { get; private set; }
+
+        public int RedoAsyncCalls { get; private set; }
+
+        public void Do()
+        {
+        }
+
+        public void Undo()
+        {
+        }
+
+        public void Redo()
+        {
+            RedoCalls++;
+        }
+
+        public ValueTask DoAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return default;
+        }
+
+        public ValueTask UndoAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return default;
+        }
+
+        public ValueTask RedoAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            RedoAsyncCalls++;
+            return default;
+        }
+    }
+
+    private sealed class ThrowingPostContext : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback callback, object? state)
+        {
+            throw new InvalidOperationException("post failed");
         }
     }
 
