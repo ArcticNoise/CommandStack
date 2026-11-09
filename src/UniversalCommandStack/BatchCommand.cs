@@ -2,8 +2,12 @@ namespace UniversalCommandStack;
 
 /// <summary>
 /// One history entry that runs child commands in order.
-/// Undo reverses that order. Redo uses the forward order again.
-/// A batch that contains an asynchronous child implements both contracts, and its synchronous methods reject the call.
+/// <see cref="Do"/> and <see cref="Redo"/> walk from first to last. <see cref="Undo"/> walks from last to first.
+/// <see cref="CommandStack"/> stores the batch as one entry and raises one pair of command events for the batch.
+/// A child that throws stops the walk. Children that already finished a do or redo are undone from last to first.
+/// Children that already finished an undo are redone from the earliest undone child toward the last, so a failed undo leaves the batch applied.
+/// Compensation uses <see cref="CancellationToken.None"/>. If compensation throws, the caller receives <see cref="BatchCompensationException"/> and the original failure is <see cref="Exception.InnerException"/>.
+/// A batch that contains an asynchronous child reports <see cref="IsAsynchronous"/>, and its synchronous methods throw <see cref="CommandStackException"/>.
 /// </summary>
 public sealed class BatchCommand : ISyncCommand, IAsyncCommand
 {
@@ -15,22 +19,40 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
         IsAsynchronous = isAsynchronous;
     }
 
-    /// <summary>True when <see cref="Builder.AddAsync"/> stored at least one child.</summary>
+    /// <summary>
+    /// True when <see cref="Builder.AddAsync"/> stored at least one child.
+    /// When this is true, <see cref="Do"/>, <see cref="Undo"/>, and <see cref="Redo"/> throw <see cref="CommandStackException"/>.
+    /// </summary>
     public bool IsAsynchronous { get; }
 
-    /// <summary>Applies every child from first to last.</summary>
+    /// <summary>
+    /// Applies every child from first to last on the calling thread.
+    /// A later child's exception undoes the children that already returned, from last to first, and then propagates.
+    /// </summary>
+    /// <exception cref="CommandStackException"><see cref="IsAsynchronous"/> is true. <see cref="CommandStackException.Kind"/> is <see cref="CommandStackExceptionKind.SynchronousOperationRequiresAsync"/>.</exception>
+    /// <exception cref="BatchCompensationException">A child threw, and undoing a child that had finished also threw.</exception>
     public void Do()
     {
         Run(forward: true, Step.Do);
     }
 
-    /// <summary>Reverses every child from last to first.</summary>
+    /// <summary>
+    /// Reverses every child from last to first on the calling thread.
+    /// A later child's exception redoes the children that were already undone and then propagates.
+    /// </summary>
+    /// <exception cref="CommandStackException"><see cref="IsAsynchronous"/> is true. <see cref="CommandStackException.Kind"/> is <see cref="CommandStackExceptionKind.SynchronousOperationRequiresAsync"/>.</exception>
+    /// <exception cref="BatchCompensationException">A child threw, and redoing a child that had been undone also threw.</exception>
     public void Undo()
     {
         Run(forward: false, Step.Undo);
     }
 
-    /// <summary>Reapplies every child from first to last.</summary>
+    /// <summary>
+    /// Reapplies every child from first to last on the calling thread.
+    /// A later child's exception undoes the children that already returned, from last to first, and then propagates.
+    /// </summary>
+    /// <exception cref="CommandStackException"><see cref="IsAsynchronous"/> is true. <see cref="CommandStackException.Kind"/> is <see cref="CommandStackExceptionKind.SynchronousOperationRequiresAsync"/>.</exception>
+    /// <exception cref="BatchCompensationException">A child threw, and undoing a child that had finished also threw.</exception>
     public void Redo()
     {
         Run(forward: true, Step.Redo);
@@ -38,8 +60,14 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
 
     /// <summary>
     /// Applies every child from first to last.
-    /// After a child actually suspends, the next child resumes on the caller <see cref="SynchronizationContext"/> when one was current.
+    /// When <see cref="IsAsynchronous"/> is false, checks <paramref name="cancellationToken"/> and then calls <see cref="Do"/> on the calling thread.
+    /// Otherwise awaits each child. A synchronous child runs inline. After a child suspends, the next child, compensation, and the rest of this task resume on the caller <see cref="SynchronizationContext"/> when one was current.
+    /// The stack does not install a context. Compensation of children that already finished passes <see cref="CancellationToken.None"/>.
     /// </summary>
+    /// <param name="cancellationToken">Forwarded to asynchronous children. Checked before a synchronous batch or a synchronous child runs.</param>
+    /// <returns>A completed task when every child finished inline. An incomplete task when an asynchronous child suspended.</returns>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is cancelled, or an asynchronous child reports cancellation. Children that had already finished are compensated before the exception propagates.</exception>
+    /// <exception cref="BatchCompensationException">A child threw, and undoing a child that had finished also threw.</exception>
     public ValueTask DoAsync(CancellationToken cancellationToken)
     {
         if (!IsAsynchronous)
@@ -52,7 +80,15 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
         return RunAsync(forward: true, Step.Do, cancellationToken);
     }
 
-    /// <summary>Reverses every child from last to first. Synchronous children run inline.</summary>
+    /// <summary>
+    /// Reverses every child from last to first. Synchronous children run inline.
+    /// When <see cref="IsAsynchronous"/> is false, checks <paramref name="cancellationToken"/> and then calls <see cref="Undo"/> on the calling thread.
+    /// After a child suspends, resumption follows <see cref="DoAsync"/>. A failed undo redoes the children that were already undone.
+    /// </summary>
+    /// <param name="cancellationToken">Forwarded to asynchronous children. Checked before a synchronous batch or a synchronous child runs. Ignored by compensation.</param>
+    /// <returns>A completed task when every child finished inline. An incomplete task when an asynchronous child suspended.</returns>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is cancelled, or an asynchronous child reports cancellation. Children that had already been undone are redone before the exception propagates.</exception>
+    /// <exception cref="BatchCompensationException">A child threw, and redoing a child that had been undone also threw.</exception>
     public ValueTask UndoAsync(CancellationToken cancellationToken)
     {
         if (!IsAsynchronous)
@@ -65,7 +101,15 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
         return RunAsync(forward: false, Step.Undo, cancellationToken);
     }
 
-    /// <summary>Reapplies every child from first to last. Synchronous children run inline.</summary>
+    /// <summary>
+    /// Reapplies every child from first to last. Synchronous children run inline.
+    /// When <see cref="IsAsynchronous"/> is false, checks <paramref name="cancellationToken"/> and then calls <see cref="Redo"/> on the calling thread.
+    /// After a child suspends, resumption follows <see cref="DoAsync"/>.
+    /// </summary>
+    /// <param name="cancellationToken">Forwarded to asynchronous children. Checked before a synchronous batch or a synchronous child runs. Ignored by compensation.</param>
+    /// <returns>A completed task when every child finished inline. An incomplete task when an asynchronous child suspended.</returns>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is cancelled, or an asynchronous child reports cancellation. Children that had already finished are compensated before the exception propagates.</exception>
+    /// <exception cref="BatchCompensationException">A child threw, and undoing a child that had finished also threw.</exception>
     public ValueTask RedoAsync(CancellationToken cancellationToken)
     {
         if (!IsAsynchronous)
@@ -324,7 +368,19 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
     {
         private readonly List<Child> _children = new();
 
-        /// <summary>Appends a synchronous child. An asynchronous <see cref="BatchCommand"/> is rejected.</summary>
+        /// <summary>Creates an empty builder. <see cref="Build"/> throws until a child is added.</summary>
+        public Builder()
+        {
+        }
+
+        /// <summary>
+        /// Appends a synchronous child and returns this builder.
+        /// A synchronous nested <see cref="BatchCommand"/> is accepted. An asynchronous nested batch is rejected.
+        /// </summary>
+        /// <param name="command">Child invoked through <see cref="ISyncCommand"/>.</param>
+        /// <returns>This builder.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="command"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="command"/> is a <see cref="BatchCommand"/> whose <see cref="IsAsynchronous"/> property is true.</exception>
         public Builder AddSync(ISyncCommand command)
         {
             ArgumentNullException.ThrowIfNull(command);
@@ -339,7 +395,13 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
             return this;
         }
 
-        /// <summary>Appends an asynchronous child. The resulting batch must run through the asynchronous methods.</summary>
+        /// <summary>
+        /// Appends an asynchronous child and returns this builder.
+        /// The built batch has <see cref="IsAsynchronous"/> true and must run through <see cref="DoAsync"/>, <see cref="UndoAsync"/>, and <see cref="RedoAsync"/>.
+        /// </summary>
+        /// <param name="command">Child invoked through <see cref="IAsyncCommand"/>. A nested asynchronous <see cref="BatchCommand"/> belongs here.</param>
+        /// <returns>This builder.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="command"/> is null.</exception>
         public Builder AddAsync(IAsyncCommand command)
         {
             ArgumentNullException.ThrowIfNull(command);
@@ -347,7 +409,12 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
             return this;
         }
 
-        /// <summary>Copies the current children. Later <see cref="AddSync"/> or <see cref="AddAsync"/> calls do not change the returned batch.</summary>
+        /// <summary>
+        /// Copies the current children into a new <see cref="BatchCommand"/>.
+        /// Later <see cref="AddSync"/> or <see cref="AddAsync"/> calls do not change the returned batch.
+        /// </summary>
+        /// <returns>A batch with at least one child.</returns>
+        /// <exception cref="InvalidOperationException">No child has been added.</exception>
         public BatchCommand Build()
         {
             if (_children.Count == 0)

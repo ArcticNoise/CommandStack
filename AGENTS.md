@@ -22,7 +22,7 @@ dotnet build benchmarks/UniversalCommandStack.Benchmarks/UniversalCommandStack.B
 dotnet run -c Release --project benchmarks/UniversalCommandStack.Benchmarks
 ```
 
-Run the test command and the coverage check locally before opening a pull request. There is no GitHub Actions workflow. The coverage command prints both target frameworks and exits nonzero below the floor. The floor is 0.99 lines and 0.99 branches. The measured rates are 0.9983 lines and 1.0 branches. The floor is under that measurement.
+Run the test command and the coverage check locally before opening a pull request. There is no GitHub Actions workflow. The coverage command prints both target frameworks and exits nonzero below the floor. The floor is 0.99 lines and 0.99 branches. The measured rates are 0.9965 lines and 1.0 branches. The floor is under that measurement.
 
 Run the benchmarks on a private machine. Do not publish a package from this repository.
 

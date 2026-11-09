@@ -97,7 +97,7 @@ catch (CommandStackBusyException)
 }
 ```
 
-`CanUndo` and `CanRedo` report history. They stay true while the stack is busy. Check `IsBusy` before calling.
+`CanUndo` and `CanRedo` reflect the current history counts. A busy stack does not by itself clear them. During the first in-flight execute both are false because the count is still zero. Check `IsBusy` before calling.
 
 If `Do`, `Undo`, or `Redo` throws, the history cursor stays where it was. A failed execute does not clear the redo branch. A failed undo leaves the command on the undo stack. A failed redo leaves it on the redo stack. The stack does not call `Undo` to compensate a single command. The command owns its own partial changes.
 
@@ -117,7 +117,7 @@ That call throws `OperationCanceledException`. `UndoCount` stays 0 and `IsBusy` 
 
 `MaximumHistory` is the number of undo entries kept after a successful execute. The default is unlimited. A value below 1 is rejected.
 
-When a successful execute would pass that maximum, the stack drops the oldest undo entries. It does not call `Undo` on them, so their changes stay in the model. Redo entries are not counted. A successful execute still clears the redo branch before the new entry is pushed and the undo list is trimmed. Undo and redo only move an entry between the two branches. The trim runs inside the gate, after the command succeeds and before `CommandExecuted`. There is no separate event. A failed execute does not trim and does not clear redo.
+When a successful execute would pass that maximum, the stack drops the oldest undo entries. It does not call `Undo` on them, so their changes stay in the model. Redo entries are not counted toward the trim. A successful execute still clears the redo branch before the new entry is pushed and the undo list is trimmed. Undo and redo only move an entry between the two branches, so they never push the redo count above the limit. The trim runs inside the gate, after the command succeeds and before `CommandExecuted`. There is no separate event. A failed execute does not trim and does not clear redo.
 
 ```csharp
 var stack = new CommandStack(new CommandStackOptions { MaximumHistory = 2 });
@@ -191,7 +191,7 @@ python3 scripts/coverage-summary.py --min-line-rate 0.99 --min-branch-rate 0.99 
 dotnet run -c Release --project benchmarks/UniversalCommandStack.Benchmarks
 ```
 
-`dotnet test` runs the `net8.0` and `net10.0` test assemblies. Coverage is collected for the `UniversalCommandStack` assembly. `scripts/coverage-summary.py` prints both reports and exits nonzero when a report is below the floor. The floor is 0.99 lines and 0.99 branches. The measured rate on 2026-11-10 (Asia/Singapore) was 0.9983 lines and 1.0 branches. The floor is not a claim that every future edit will stay at 1.0. Run the tests and the coverage check locally before opening a pull request. This repository has no GitHub Actions workflow. The benchmark project is a bounded BenchmarkDotNet throughput job, with a fixed warmup and iteration count, a memory diagnoser, and a naive stack beside the library. Run it on a private machine.
+`dotnet test` runs the `net8.0` and `net10.0` test assemblies. Coverage is collected for the `UniversalCommandStack` assembly. `scripts/coverage-summary.py` prints both reports and exits nonzero when a report is below the floor. The floor is 0.99 lines and 0.99 branches. The measured rate on 2026-11-10 (Asia/Singapore) was 0.9965 lines (586 of 588) and 1.0 branches (188 of 188). The floor is not a claim that every future edit will stay at 1.0. Run the tests and the coverage check locally before opening a pull request. This repository has no GitHub Actions workflow. The benchmark project is a bounded BenchmarkDotNet throughput job, with a fixed warmup and iteration count, a memory diagnoser, and a naive stack beside the library. Run it on a private machine.
 
 ## Limits
 
