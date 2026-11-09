@@ -67,7 +67,7 @@ A synchronous batch can be passed to `Execute`. A batch with any `AddAsync` chil
 
 ## One operation at a time
 
-`IsBusy` is true while a call is inside the stack. Another `Execute`, `ExecuteAsync`, `Undo`, `UndoAsync`, `Redo`, `RedoAsync`, or `Clear` throws `CommandStackBusyException`. This includes calls made from `Do`, from a batch child, and from `CommandExecuting` or `CommandExecuted`. Catch that exception inside the command only when the command should still complete. If the exception escapes `Do`, the stack does not record the command.
+`IsBusy` is true while a call is inside the stack. By default, another `Execute`, `ExecuteAsync`, `Undo`, `UndoAsync`, `Redo`, `RedoAsync`, or `Clear` throws `CommandStackBusyException`. This includes calls made from `Do`, from a batch child, and from `CommandExecuting` or `CommandExecuted`. Catch that exception inside the command only when the command should still complete. If the exception escapes `Do`, the stack does not record the command. `QueueWhenBusy` changes only the asynchronous methods; see Queue below.
 
 `CanUndo` and `CanRedo` report history counts. They do not become false just because the stack is busy.
 
@@ -88,7 +88,27 @@ The stack does not compensate a single command. A `BatchCommand` undoes children
 
 `OperationCanceledException` means the history cursor did not move. A cancelled undo leaves the command undoable. After the exception, `IsBusy` is false.
 
-`Clear` drops both branches. It throws `CommandStackBusyException` when the stack is busy.
+`Clear` drops both branches. It throws `CommandStackBusyException` when the stack is busy. `Clear` is never queued.
+
+## History limit
+
+```csharp
+var stack = new CommandStack(new CommandStackOptions { MaximumHistory = 2 });
+```
+
+Null `MaximumHistory` keeps every undo entry. A value below 1 throws `ArgumentOutOfRangeException`. After a successful execute, undo entries beyond the maximum are dropped from the oldest end. Their `Undo` methods are not called. Redo entries are not counted, and a successful execute still clears the redo branch before the trim. `CommandExecuted` sees the trimmed count. A failed execute does not trim.
+
+## Queue
+
+```csharp
+var stack = new CommandStack(new CommandStackOptions { QueueWhenBusy = true });
+```
+
+The default remains the busy exception. With `QueueWhenBusy`, `ExecuteAsync`, `UndoAsync`, and `RedoAsync` wait in FIFO order instead of throwing. Synchronous `Execute`, `Undo`, `Redo`, and `Clear` still throw while the stack is busy. When the stack is idle, synchronous calls still run inline and return after the command method returns.
+
+A queued call uses the `SynchronizationContext` captured at the call. The stack does not install a context when the caller had none. Cancel the token before the queued call starts and that call throws `OperationCanceledException` without running the command. Later queued calls still run. A failure faults only that call.
+
+Do not merge commands. The stack stores each successful execute as its own history entry, or as one entry when the caller builds a `BatchCommand`.
 
 ## Tests in a consuming project
 

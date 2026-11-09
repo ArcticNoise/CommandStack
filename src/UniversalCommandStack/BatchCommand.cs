@@ -259,25 +259,18 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
 
         public void Invoke(Step step)
         {
-            if (Asynchronous)
-            {
-                throw new InvalidOperationException("An asynchronous child has no synchronous method.");
-            }
-
             var command = (ISyncCommand)_command;
-            switch (step)
+            if (step == Step.Do)
             {
-                case Step.Do:
-                    command.Do();
-                    break;
-                case Step.Undo:
-                    command.Undo();
-                    break;
-                case Step.Redo:
-                    command.Redo();
-                    break;
-                default:
-                    throw new ArgumentOutOfRangeException(nameof(step));
+                command.Do();
+            }
+            else if (step == Step.Undo)
+            {
+                command.Undo();
+            }
+            else
+            {
+                command.Redo();
             }
         }
 
@@ -291,13 +284,17 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
             }
 
             var command = (IAsyncCommand)_command;
-            return step switch
+            if (step == Step.Do)
             {
-                Step.Do => command.DoAsync(cancellationToken),
-                Step.Undo => command.UndoAsync(cancellationToken),
-                Step.Redo => command.RedoAsync(cancellationToken),
-                _ => throw new ArgumentOutOfRangeException(nameof(step)),
-            };
+                return command.DoAsync(cancellationToken);
+            }
+
+            if (step == Step.Undo)
+            {
+                return command.UndoAsync(cancellationToken);
+            }
+
+            return command.RedoAsync(cancellationToken);
         }
     }
 

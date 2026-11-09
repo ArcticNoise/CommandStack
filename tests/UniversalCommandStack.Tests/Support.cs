@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
+
 namespace UniversalCommandStack.Tests;
 
 internal sealed class Journal
@@ -264,6 +267,84 @@ internal sealed class FaultCommand : IAsyncCommand
     {
         return ValueTask.FromException(new InvalidOperationException("redo failed"));
     }
+}
+
+internal sealed class MessageLoop : SynchronizationContext, IDisposable
+{
+    private readonly BlockingCollection<Work> _queue = new();
+    private readonly Thread _thread;
+    private int _posts;
+
+    public MessageLoop()
+    {
+        using var ready = new ManualResetEventSlim(false);
+        _thread = new Thread(() =>
+        {
+            SetSynchronizationContext(this);
+            ready.Set();
+            foreach (var work in _queue.GetConsumingEnumerable())
+            {
+                work.Callback(work.State);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "command-stack-message-loop",
+        };
+        _thread.Start();
+        ready.Wait();
+    }
+
+    public int ThreadId => _thread.ManagedThreadId;
+
+    public int Posts => Volatile.Read(ref _posts);
+
+    public override void Post(SendOrPostCallback callback, object? state)
+    {
+        Interlocked.Increment(ref _posts);
+        _queue.Add(new Work(callback, state));
+    }
+
+    public void Invoke(Action action)
+    {
+        if (Environment.CurrentManagedThreadId == ThreadId)
+        {
+            action();
+            return;
+        }
+
+        Exception? error = null;
+        using var done = new ManualResetEventSlim(false);
+        Post(_ =>
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception exception)
+            {
+                error = exception;
+            }
+            finally
+            {
+                done.Set();
+            }
+        }, null);
+        done.Wait();
+        if (error is not null)
+        {
+            ExceptionDispatchInfo.Capture(error).Throw();
+        }
+    }
+
+    public void Dispose()
+    {
+        _queue.CompleteAdding();
+        _thread.Join();
+        _queue.Dispose();
+    }
+
+    private readonly record struct Work(SendOrPostCallback Callback, object? State);
 }
 
 internal sealed class RecordingContext : SynchronizationContext

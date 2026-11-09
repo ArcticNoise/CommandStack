@@ -14,6 +14,8 @@ public sealed class UsageTests
         await GettingStarted.BusyRejection();
         GettingStarted.FailedExecuteIsNotRecorded();
         await GettingStarted.CancelledExecuteIsNotRecorded();
+        GettingStarted.HistoryLimitDropsTheOldestUndo();
+        await GettingStarted.QueueWaitsForTheBusyCommand();
         GettingStarted.NewExecuteDropsRedo();
     }
 }

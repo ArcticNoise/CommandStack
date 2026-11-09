@@ -1,19 +1,45 @@
+using System.Runtime.ExceptionServices;
+
 namespace UniversalCommandStack;
 
 /// <summary>
 /// Undo and redo history for synchronous and asynchronous commands.
 /// A successful call records one history entry. Undo walks backward. Redo walks forward.
 /// A successful execute drops the redo branch.
-/// Calls made while an operation is in progress throw <see cref="CommandStackBusyException"/>.
-/// The stack does not queue them, run them on a worker, or block on asynchronous work.
+/// By default, a call made while an operation is in progress throws <see cref="CommandStackBusyException"/>.
+/// <see cref="CommandStackOptions.QueueWhenBusy"/> waits for asynchronous calls instead.
+/// The stack does not run commands on a worker and does not block on an incomplete task.
 /// </summary>
-public sealed class CommandStack
+public sealed partial class CommandStack
 {
     private readonly Stack<HistoryEntry> _undo = new();
     private readonly Stack<HistoryEntry> _redo = new();
+    private readonly int? _maximumHistory;
+    private readonly CallerQueue? _queue;
     private int _gate;
     private int _undoCount;
     private int _redoCount;
+
+    /// <summary>Creates a stack with unlimited history that rejects calls while it is busy.</summary>
+    public CommandStack()
+        : this(default)
+    {
+    }
+
+    /// <summary>Creates a stack from <paramref name="options"/>.</summary>
+    public CommandStack(CommandStackOptions options)
+    {
+        if (options.MaximumHistory is int maximum)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(maximum, 1, nameof(options.MaximumHistory));
+        }
+
+        _maximumHistory = options.MaximumHistory;
+        if (options.QueueWhenBusy)
+        {
+            _queue = new CallerQueue();
+        }
+    }
 
     /// <summary>Raised after the stack accepts a call and before the command method runs.</summary>
     public event EventHandler<CommandEventArgs>? CommandExecuting;
@@ -27,7 +53,7 @@ public sealed class CommandStack
     /// <summary>True when at least one command can be redone.</summary>
     public bool CanRedo => Volatile.Read(ref _redoCount) > 0;
 
-    /// <summary>True while a stack operation is inside the gate.</summary>
+    /// <summary>True while a stack operation is inside the gate, including a queued operation that has not finished.</summary>
     public bool IsBusy => Volatile.Read(ref _gate) != 0;
 
     /// <summary>Number of commands that can be undone.</summary>
@@ -36,15 +62,31 @@ public sealed class CommandStack
     /// <summary>Number of commands that can be redone.</summary>
     public int RedoCount => Volatile.Read(ref _redoCount);
 
+    /// <summary>
+    /// Maximum undo entries retained after a successful execute.
+    /// Null when history is unlimited.
+    /// </summary>
+    public int? MaximumHistory => _maximumHistory;
+
+    /// <summary>True when asynchronous calls wait instead of throwing <see cref="CommandStackBusyException"/>.</summary>
+    public bool QueueWhenBusy => _queue is not null;
+
     /// <summary>Runs a synchronous command inline and records it when <see cref="ISyncCommand.Do"/> returns.</summary>
     public void Execute(ISyncCommand command)
     {
         ArgumentNullException.ThrowIfNull(command);
-        RunSync(
-            () => command,
-            command.Do,
-            () => Commit(command, asynchronous: false),
-            CommandOperation.Execute);
+        Enter();
+        try
+        {
+            Raise(CommandExecuting, command, CommandOperation.Execute);
+            command.Do();
+            Commit(command, asynchronous: false);
+            Raise(CommandExecuted, command, CommandOperation.Execute);
+        }
+        finally
+        {
+            Release();
+        }
     }
 
     /// <summary>
@@ -52,88 +94,102 @@ public sealed class CommandStack
     /// An incomplete task keeps the gate until it finishes.
     /// After that suspension, work resumes on the caller <see cref="SynchronizationContext"/> when one was current.
     /// The stack does not install a context when the caller has none.
+    /// When <see cref="QueueWhenBusy"/> is set and the stack is busy, the call waits in FIFO order.
     /// </summary>
     public ValueTask ExecuteAsync(IAsyncCommand command, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(command);
-        return RunAsync(
-            cancellationToken,
-            () => (command, () => command.DoAsync(cancellationToken)),
-            () => Commit(command, asynchronous: true),
-            CommandOperation.Execute);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_queue is null)
+        {
+            Enter();
+            return ExecuteAsyncOwned(command, cancellationToken, pending: null);
+        }
+
+        return _queue.RunOrEnqueue(this, PendingKind.Execute, command, cancellationToken);
     }
 
     /// <summary>Undoes the latest synchronous command inline.</summary>
     public void Undo()
     {
-        HistoryEntry? entry = null;
-        RunSync(
-            () =>
+        Enter();
+        try
+        {
+            var entry = PeekUndo();
+            if (entry.Asynchronous)
             {
-                entry = PeekUndo();
-                if (entry.Asynchronous)
-                {
-                    throw SynchronousCallRejected();
-                }
+                throw SynchronousCallRejected();
+            }
 
-                return entry.Command;
-            },
-            () => entry!.Undo(),
-            () => MoveUndoToRedo(entry!),
-            CommandOperation.Undo);
+            var command = entry.Command;
+            Raise(CommandExecuting, command, CommandOperation.Undo);
+            entry.Undo();
+            MoveUndoToRedo();
+            Raise(CommandExecuted, command, CommandOperation.Undo);
+        }
+        finally
+        {
+            Release();
+        }
     }
 
-    /// <summary>Undoes the latest command. A synchronous entry runs inline.</summary>
+    /// <summary>
+    /// Undoes the latest command. A synchronous entry runs inline.
+    /// When <see cref="QueueWhenBusy"/> is set and the stack is busy, the call waits in FIFO order.
+    /// </summary>
     public ValueTask UndoAsync(CancellationToken cancellationToken = default)
     {
-        HistoryEntry? entry = null;
-        return RunAsync(
-            cancellationToken,
-            () =>
-            {
-                entry = PeekUndo();
-                return (entry.Command, () => entry.UndoAsync(cancellationToken));
-            },
-            () => MoveUndoToRedo(entry!),
-            CommandOperation.Undo);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_queue is null)
+        {
+            Enter();
+            return UndoAsyncOwned(cancellationToken, pending: null);
+        }
+
+        return _queue.RunOrEnqueue(this, PendingKind.Undo, command: null, cancellationToken);
     }
 
     /// <summary>Redoes the latest undone synchronous command inline.</summary>
     public void Redo()
     {
-        HistoryEntry? entry = null;
-        RunSync(
-            () =>
+        Enter();
+        try
+        {
+            var entry = PeekRedo();
+            if (entry.Asynchronous)
             {
-                entry = PeekRedo();
-                if (entry.Asynchronous)
-                {
-                    throw SynchronousCallRejected();
-                }
+                throw SynchronousCallRejected();
+            }
 
-                return entry.Command;
-            },
-            () => entry!.Redo(),
-            () => MoveRedoToUndo(entry!),
-            CommandOperation.Redo);
+            var command = entry.Command;
+            Raise(CommandExecuting, command, CommandOperation.Redo);
+            entry.Redo();
+            MoveRedoToUndo();
+            Raise(CommandExecuted, command, CommandOperation.Redo);
+        }
+        finally
+        {
+            Release();
+        }
     }
 
-    /// <summary>Redoes the latest undone command. A synchronous entry runs inline.</summary>
+    /// <summary>
+    /// Redoes the latest undone command. A synchronous entry runs inline.
+    /// When <see cref="QueueWhenBusy"/> is set and the stack is busy, the call waits in FIFO order.
+    /// </summary>
     public ValueTask RedoAsync(CancellationToken cancellationToken = default)
     {
-        HistoryEntry? entry = null;
-        return RunAsync(
-            cancellationToken,
-            () =>
-            {
-                entry = PeekRedo();
-                return (entry.Command, () => entry.RedoAsync(cancellationToken));
-            },
-            () => MoveRedoToUndo(entry!),
-            CommandOperation.Redo);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_queue is null)
+        {
+            Enter();
+            return RedoAsyncOwned(cancellationToken, pending: null);
+        }
+
+        return _queue.RunOrEnqueue(this, PendingKind.Redo, command: null, cancellationToken);
     }
 
-    /// <summary>Drops undo and redo history. Throws when the stack is busy.</summary>
+    /// <summary>Drops undo and redo history. Throws when the stack is busy. This call is never queued.</summary>
     public void Clear()
     {
         Enter();
@@ -145,73 +201,159 @@ public sealed class CommandStack
         }
         finally
         {
-            Exit();
+            Release();
         }
     }
 
-    private void RunSync(Func<ICommand> prepare, Action invoke, Action commit, CommandOperation operation)
+    private ValueTask ExecuteAsyncOwned(IAsyncCommand command, CancellationToken cancellationToken, Pending? pending)
     {
-        Enter();
         try
         {
-            var command = prepare();
-            Raise(CommandExecuting, command, operation);
-            invoke();
-            commit();
-            Raise(CommandExecuted, command, operation);
-        }
-        finally
-        {
-            Exit();
-        }
-    }
-
-    private ValueTask RunAsync(
-        CancellationToken cancellationToken,
-        Func<(ICommand Command, Func<ValueTask> Invoke)> prepare,
-        Action commit,
-        CommandOperation operation)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        Enter();
-        var release = true;
-        try
-        {
-            var (command, invoke) = prepare();
-            Raise(CommandExecuting, command, operation);
-            var task = invoke();
+            Raise(CommandExecuting, command, CommandOperation.Execute);
+            var task = command.DoAsync(cancellationToken);
             if (!task.IsCompleted)
             {
-                // FinishAsync exits the gate after the command finishes.
-                release = false;
-                return FinishAsync(task, commit, command, operation);
+                return FinishAsync(task, command, CommandOperation.Execute, asynchronous: true, pending);
             }
 
             task.GetAwaiter().GetResult();
-            commit();
-            Raise(CommandExecuted, command, operation);
+            Commit(command, asynchronous: true);
+            Raise(CommandExecuted, command, CommandOperation.Execute);
+        }
+        catch (Exception exception)
+        {
+            Finish(pending, exception);
             return default;
         }
-        finally
-        {
-            if (release)
-            {
-                Exit();
-            }
-        }
+
+        Finish(pending, null);
+        return default;
     }
 
-    private async ValueTask FinishAsync(ValueTask task, Action commit, ICommand command, CommandOperation operation)
+    private ValueTask UndoAsyncOwned(CancellationToken cancellationToken, Pending? pending)
     {
         try
         {
+            var entry = PeekUndo();
+            var command = entry.Command;
+            Raise(CommandExecuting, command, CommandOperation.Undo);
+            var task = entry.UndoAsync(cancellationToken);
+            if (!task.IsCompleted)
+            {
+                return FinishAsync(task, command, CommandOperation.Undo, entry.Asynchronous, pending);
+            }
+
+            task.GetAwaiter().GetResult();
+            MoveUndoToRedo();
+            Raise(CommandExecuted, command, CommandOperation.Undo);
+        }
+        catch (Exception exception)
+        {
+            Finish(pending, exception);
+            return default;
+        }
+
+        Finish(pending, null);
+        return default;
+    }
+
+    private ValueTask RedoAsyncOwned(CancellationToken cancellationToken, Pending? pending)
+    {
+        try
+        {
+            var entry = PeekRedo();
+            var command = entry.Command;
+            Raise(CommandExecuting, command, CommandOperation.Redo);
+            var task = entry.RedoAsync(cancellationToken);
+            if (!task.IsCompleted)
+            {
+                return FinishAsync(task, command, CommandOperation.Redo, entry.Asynchronous, pending);
+            }
+
+            task.GetAwaiter().GetResult();
+            MoveRedoToUndo();
+            Raise(CommandExecuted, command, CommandOperation.Redo);
+        }
+        catch (Exception exception)
+        {
+            Finish(pending, exception);
+            return default;
+        }
+
+        Finish(pending, null);
+        return default;
+    }
+
+    private async ValueTask FinishAsync(
+        ValueTask task,
+        ICommand command,
+        CommandOperation operation,
+        bool asynchronous,
+        Pending? pending)
+    {
+        Exception? error = null;
+        try
+        {
             await task;
-            commit();
+            if (operation == CommandOperation.Execute)
+            {
+                Commit(command, asynchronous);
+            }
+            else if (operation == CommandOperation.Undo)
+            {
+                MoveUndoToRedo();
+            }
+            else
+            {
+                MoveRedoToUndo();
+            }
+
             Raise(CommandExecuted, command, operation);
         }
-        finally
+        catch (Exception exception)
         {
-            Exit();
+            error = exception;
+        }
+
+        Finish(pending, error);
+    }
+
+    private void Finish(Pending? pending, Exception? error)
+    {
+        if (_queue is null)
+        {
+            Volatile.Write(ref _gate, 0);
+            if (error is not null)
+            {
+                ExceptionDispatchInfo.Capture(error).Throw();
+            }
+
+            return;
+        }
+
+        _queue.Finish(this, pending, error);
+    }
+
+    private void Release()
+    {
+        Finish(pending: null, error: null);
+    }
+
+    private void Enter()
+    {
+        if (_queue is null)
+        {
+            if (Interlocked.CompareExchange(ref _gate, 1, 0) != 0)
+            {
+                throw new CommandStackBusyException();
+            }
+
+            return;
+        }
+
+        if (!_queue.TryEnter(ref _gate))
+        {
+            throw new CommandStackBusyException();
         }
     }
 
@@ -242,23 +384,44 @@ public sealed class CommandStack
 
     private void Commit(ICommand command, bool asynchronous)
     {
-        var entry = new HistoryEntry(command, asynchronous);
         _redo.Clear();
-        _undo.Push(entry);
+        _undo.Push(new HistoryEntry(command, asynchronous));
+        if (_maximumHistory is int maximum && _undo.Count > maximum)
+        {
+            TrimUndo(maximum);
+        }
+
         PublishCounts();
     }
 
-    private void MoveUndoToRedo(HistoryEntry entry)
+    /// <summary>
+    /// Keeps the newest <paramref name="maximum"/> undo entries.
+    /// The stack enumerates from the newest entry, so the array is filled from the end.
+    /// </summary>
+    private void TrimUndo(int maximum)
     {
-        _undo.Pop();
-        _redo.Push(entry);
+        var kept = new HistoryEntry[maximum];
+        for (var index = maximum - 1; index >= 0; index--)
+        {
+            kept[index] = _undo.Pop();
+        }
+
+        _undo.Clear();
+        for (var index = 0; index < kept.Length; index++)
+        {
+            _undo.Push(kept[index]);
+        }
+    }
+
+    private void MoveUndoToRedo()
+    {
+        _redo.Push(_undo.Pop());
         PublishCounts();
     }
 
-    private void MoveRedoToUndo(HistoryEntry entry)
+    private void MoveRedoToUndo()
     {
-        _redo.Pop();
-        _undo.Push(entry);
+        _undo.Push(_redo.Pop());
         PublishCounts();
     }
 
@@ -268,19 +431,6 @@ public sealed class CommandStack
         Volatile.Write(ref _redoCount, _redo.Count);
     }
 
-    private void Enter()
-    {
-        if (Interlocked.CompareExchange(ref _gate, 1, 0) != 0)
-        {
-            throw new CommandStackBusyException();
-        }
-    }
-
-    private void Exit()
-    {
-        Volatile.Write(ref _gate, 0);
-    }
-
     private static CommandStackException SynchronousCallRejected()
     {
         return new CommandStackException(
@@ -288,7 +438,7 @@ public sealed class CommandStack
             "The next command is asynchronous. Call the asynchronous method.");
     }
 
-    private sealed class HistoryEntry
+    private readonly struct HistoryEntry
     {
         public HistoryEntry(ICommand command, bool asynchronous)
         {

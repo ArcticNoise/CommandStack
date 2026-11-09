@@ -154,6 +154,51 @@ public static class GettingStarted
         }
     }
 
+    public static void HistoryLimitDropsTheOldestUndo()
+    {
+        var stack = new CommandStack(new CommandStackOptions { MaximumHistory = 2 });
+        var value = 0;
+        stack.Execute(new Counter(change => value += change));
+        stack.Execute(new Counter(change => value += change));
+        stack.Execute(new Counter(change => value += change));
+        stack.Undo();
+        stack.Undo();
+        if (value != 1 || stack.UndoCount != 0 || stack.CanUndo)
+        {
+            throw new InvalidOperationException("The history limit did not drop the oldest undo entry.");
+        }
+    }
+
+    public static async Task QueueWaitsForTheBusyCommand()
+    {
+        var stack = new CommandStack(new CommandStackOptions { QueueWhenBusy = true });
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var value = 0;
+        var pending = stack.ExecuteAsync(new WaitingCommand(gate));
+        var queued = stack.ExecuteAsync(new AsyncCounter(change => value += change));
+        try
+        {
+            stack.Execute(new Counter(_ => { }));
+            throw new InvalidOperationException("A busy queueing stack accepted a synchronous command.");
+        }
+        catch (CommandStackBusyException)
+        {
+        }
+
+        if (queued.IsCompleted || value != 0)
+        {
+            throw new InvalidOperationException("The queued command ran before the busy command finished.");
+        }
+
+        gate.SetResult(true);
+        await pending;
+        await queued;
+        if (value != 1 || stack.UndoCount != 2 || stack.IsBusy)
+        {
+            throw new InvalidOperationException("The queued command did not run after the busy command.");
+        }
+    }
+
     public static void NewExecuteDropsRedo()
     {
         var stack = new CommandStack();

@@ -19,6 +19,8 @@ public sealed class ReadmeTests
             "catch (CommandStackBusyException)",
             "await stack.ExecuteAsync(new AsyncCounter(_ => { }), cts.Token);",
             "stack.Execute(new Counter(change => value += change * 2));",
+            "new CommandStack(new CommandStackOptions { MaximumHistory = 2 })",
+            "new CommandStack(new CommandStackOptions { QueueWhenBusy = true })",
         ];
 
         foreach (var marker in markers)
