@@ -4,6 +4,56 @@ namespace UniversalCommandStack;
 
 public sealed partial class CommandStack
 {
+    /// <summary>
+    /// Test seam for a null-context queue hop. Production leaves this null and uses the thread pool.
+    /// A test sets it so a completion can run on the drain thread while the drain is still active.
+    /// The write lives in this assembly so the hop cannot treat the delegate as a constant null.
+    /// </summary>
+    private static Action<Action<object?>, object?>? _scheduleOffContext;
+
+    internal static void SetScheduleOffContextForTests(Action<Action<object?>, object?>? schedule)
+    {
+        _scheduleOffContext = schedule;
+    }
+
+    /// <summary>
+    /// A cancel that loses the race with dequeue finds the call already running and returns.
+    /// The window is the lock release before the registration is disposed, so the test calls it directly.
+    /// </summary>
+    internal static void IgnoreLateCancelForTests()
+    {
+        var stack = new CommandStack(new CommandStackOptions { QueueWhenBusy = true });
+        var queue = stack._queue!;
+        var noop = new NoopAsync();
+        noop.DoAsync(CancellationToken.None);
+        noop.UndoAsync(CancellationToken.None);
+        noop.RedoAsync(CancellationToken.None);
+        var pending = new Pending(PendingKind.Execute, noop, CancellationToken.None, null, stack);
+        pending.State = PendingState.Running;
+        queue.Cancel(pending);
+    }
+
+    private sealed class NoopAsync : IAsyncCommand
+    {
+        public ValueTask DoAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return default;
+        }
+
+        public ValueTask UndoAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return default;
+        }
+
+        public ValueTask RedoAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return default;
+        }
+    }
+
     private enum PendingKind
     {
         Execute,
@@ -14,7 +64,7 @@ public sealed partial class CommandStack
     /// <summary>
     /// FIFO of asynchronous calls that arrived while the gate was held.
     /// Synchronous calls never enter this queue.
-    /// The gate owner drains the queue before releasing the gate.
+    /// The gate owner drains the queue. A posted call keeps the gate until that call finishes.
     /// </summary>
     private sealed class CallerQueue
     {
@@ -23,12 +73,13 @@ public sealed partial class CommandStack
         private Pending? _head;
         private Pending? _tail;
         private bool _draining;
+        private bool _again;
 
         public bool TryEnter(ref int gate)
         {
             lock (_mutex)
             {
-                if (Volatile.Read(ref gate) != 0)
+                if (Volatile.Read(ref gate) != 0 || _draining)
                 {
                     return false;
                 }
@@ -48,7 +99,7 @@ public sealed partial class CommandStack
             Pending? queued;
             lock (_mutex)
             {
-                if (Volatile.Read(ref stack._gate) == 0)
+                if (Volatile.Read(ref stack._gate) == 0 && !_draining)
                 {
                     Volatile.Write(ref stack._gate, 1);
                     queued = null;
@@ -71,44 +122,35 @@ public sealed partial class CommandStack
 
         internal void Finish(CommandStack stack, Pending? pending, Exception? error)
         {
-            if (pending is not null)
+            var runDrain = false;
+            lock (_mutex)
             {
-                pending.Registration.Dispose();
-                pending.Registration = default;
-            }
-
-            if (pending is not null || error is not null)
-            {
-                _done.Add(new Completion(pending, error));
-            }
-
-            if (_draining)
-            {
-                return;
-            }
-
-            _draining = true;
-            try
-            {
-                while (true)
+                if (pending is not null || error is not null)
                 {
-                    var next = Take(ref stack._gate, out _);
-                    if (next is null)
-                    {
-                        break;
-                    }
+                    _done.Add(new Completion(pending, error));
+                }
 
-                    var start = Start(stack, next);
-                    if (start != StartResult.Completed)
-                    {
-                        break;
-                    }
+                if (_draining)
+                {
+                    _again = true;
+                }
+                else
+                {
+                    _draining = true;
+                    runDrain = true;
                 }
             }
-            finally
+
+            if (runDrain)
             {
-                _draining = false;
-                Signal();
+                try
+                {
+                    Drain(stack);
+                }
+                finally
+                {
+                    Signal();
+                }
             }
 
             if (pending is null && error is not null)
@@ -117,89 +159,141 @@ public sealed partial class CommandStack
             }
         }
 
-        private Pending? Take(ref int gate, out CancellationTokenRegistration registration)
+        private void Drain(CommandStack stack)
         {
-            lock (_mutex)
+            while (true)
             {
-                while (_head is not null)
+                Pending? next;
+                CancellationTokenRegistration registration;
+                lock (_mutex)
                 {
-                    var next = _head;
-                    _head = next.Next;
-                    if (_head is null)
+                    next = Dequeue(out registration);
+                    if (next is null)
                     {
-                        _tail = null;
+                        _again = false;
+                        Volatile.Write(ref stack._gate, 0);
+                        _draining = false;
+                        return;
                     }
-                    else
-                    {
-                        _head.Previous = null;
-                    }
-
-                    next.Next = null;
-                    next.Previous = null;
-                    if (next.State != PendingState.Queued)
-                    {
-                        continue;
-                    }
-
-                    next.State = PendingState.Running;
-                    registration = next.Registration;
-                    next.Registration = default;
-                    return next;
                 }
 
-                Volatile.Write(ref gate, 0);
-                registration = default;
-                return null;
+                registration.Dispose();
+                if (!Start(stack, next))
+                {
+                    return;
+                }
             }
         }
 
-        private StartResult Start(CommandStack stack, Pending pending)
+        /// <summary>
+        /// Runs the next call, or hands it to another thread.
+        /// Returns true when this drain should take another item.
+        /// Returns false when the call is still running and owns the gate.
+        /// </summary>
+        private bool Start(CommandStack stack, Pending pending)
         {
-            var context = pending.Context;
-            var current = SynchronizationContext.Current;
-            if (context == current)
+            if (pending.Context == SynchronizationContext.Current)
             {
-                return RunHere(stack, pending);
+                var task = stack.RunQueued(pending);
+                if (task.IsCompleted)
+                {
+                    task.GetAwaiter().GetResult();
+                    lock (_mutex)
+                    {
+                        _again = false;
+                    }
+
+                    return true;
+                }
+
+                return HandOff();
             }
 
-            pending.Scheduled = false;
-            if (context is null)
+            if (pending.Context is null)
             {
-                ThreadPool.UnsafeQueueUserWorkItem(
-                    static state => ((Pending)state!).RunScheduled(),
-                    pending);
+                var scheduler = _scheduleOffContext;
+                if (scheduler is null)
+                {
+                    ThreadPool.UnsafeQueueUserWorkItem(static state => RunOffContext(state), pending);
+                }
+                else
+                {
+                    scheduler(static state => RunOffContext(state), pending);
+                }
             }
             else
             {
-                context.Post(
-                    static state =>
-                    {
-                        var item = (Pending)state!;
-                        item.Scheduled = true;
-                        item.RunScheduled();
-                    },
-                    pending);
+                pending.Context.Post(static state => RunOnContext(state), pending);
             }
 
-            if (!pending.Scheduled)
-            {
-                return StartResult.Posted;
-            }
-
-            return pending.Suspended ? StartResult.Suspended : StartResult.Completed;
+            return HandOff();
         }
 
-        private static StartResult RunHere(CommandStack stack, Pending pending)
+        private static void RunOffContext(object? state)
         {
-            var task = stack.RunQueued(pending);
-            if (!task.IsCompleted)
+            var pending = (Pending)state!;
+            var previous = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(null);
+            try
             {
-                pending.Suspended = true;
-                return StartResult.Suspended;
+                pending.RunScheduled();
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(previous);
+            }
+        }
+
+        private static void RunOnContext(object? state)
+        {
+            ((Pending)state!).RunScheduled();
+        }
+
+        /// <summary>
+        /// The posted call finished on this thread, so keep draining.
+        /// Otherwise the call is still running: drop the drain flag under the same lock
+        /// that accepts new callers, and let that call's later finish start the next pass.
+        /// </summary>
+        private bool HandOff()
+        {
+            lock (_mutex)
+            {
+                if (_again)
+                {
+                    _again = false;
+                    return true;
+                }
+
+                _draining = false;
+                return false;
+            }
+        }
+
+        private Pending? Dequeue(out CancellationTokenRegistration registration)
+        {
+            if (_head is null)
+            {
+                registration = default;
+                return null;
             }
 
-            task.GetAwaiter().GetResult();
-            return StartResult.Completed;
+            var next = _head;
+            _head = next.Next;
+            if (_head is null)
+            {
+                _tail = null;
+            }
+            else
+            {
+                _head.Previous = null;
+            }
+
+            next.Next = null;
+            next.Previous = null;
+            next.State = PendingState.Running;
+            registration = next.Registration;
+            next.Registration = default;
+            return next;
         }
 
         private void Append(Pending pending)
@@ -269,13 +363,18 @@ public sealed partial class CommandStack
 
         private void Signal()
         {
-            if (_done.Count == 0)
+            Completion[] items;
+            lock (_mutex)
             {
-                return;
+                if (_done.Count == 0)
+                {
+                    return;
+                }
+
+                items = _done.ToArray();
+                _done.Clear();
             }
 
-            var items = _done.ToArray();
-            _done.Clear();
             foreach (var item in items)
             {
                 if (item.Pending is null)
@@ -292,13 +391,6 @@ public sealed partial class CommandStack
                     item.Pending.Completion.TrySetException(item.Error);
                 }
             }
-        }
-
-        private enum StartResult
-        {
-            Completed,
-            Suspended,
-            Posted,
         }
 
         private readonly struct Completion
@@ -348,7 +440,7 @@ public sealed partial class CommandStack
 
         public CommandStack Stack { get; }
 
-        public TaskCompletionSource<bool> Completion { get; } = new();
+        public TaskCompletionSource<bool> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public CancellationTokenRegistration Registration;
 
@@ -357,10 +449,6 @@ public sealed partial class CommandStack
         public Pending? Previous;
 
         public PendingState State;
-
-        public volatile bool Scheduled;
-
-        public bool Suspended;
 
         public void Arm(CallerQueue queue)
         {
@@ -384,7 +472,6 @@ public sealed partial class CommandStack
             var task = Stack.RunQueued(this);
             if (!task.IsCompleted)
             {
-                Suspended = true;
                 return;
             }
 

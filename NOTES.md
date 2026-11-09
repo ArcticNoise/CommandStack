@@ -109,6 +109,20 @@ No merged or coalesced commands, no branching history, no UI types, no backgroun
 - `benchmarks/UniversalCommandStack.Benchmarks` holds the bounded harness and `NaiveCommandStack`.
 - `scripts/coverage-summary.py` checks a local Cobertura report against the floor.
 
+## Queue drain corrections
+
+A review found two blocking bugs in `QueueWhenBusy` and two smaller ones. The causes below were read from the drain code and reproduced by the new tests.
+
+A posted callback set a finished flag and then called the command. The drain treated that flag, while the command had not suspended, as permission to start the next item. A `SynchronizationContext` whose `Post` starts another thread and returns once `DoAsync` has entered therefore ran two commands inside `DoAsync` at once. The thread-pool hop never set that flag. If its callback reached `Finish` while a drain was active, `Finish` returned without releasing the gate and without asking for another pass, so later queued work could be dropped and `IsBusy` could stay true. The same split existed between writing the gate to 0 and clearing the drain flag: those two writes were not in the lock that accepts new callers.
+
+The drain now has one extra flag, `_again`. `Finish` sets it under the queue lock when a drain is already active. After a post or a thread-pool hop, the drain continues only if that flag is set, which means the posted call already finished on this thread. If the flag is clear, the call is still running: the drain clears `_draining` under the same lock and does not start another command. The posted call's later `Finish` starts the next pass. When the queue is empty, the gate is published as 0 and `_draining` is cleared in that same lock. The idle check uses that lock too.
+
+`Take` copied a cancellation registration, cleared the field, and the drain discarded the copy with `out _`. `Finish` then disposed the cleared field. The original registration stayed on the `CancellationTokenSource` and rooted the pending call, the command, and the stack, including a command the history limit had already dropped. The drain now disposes the registration outside the lock as soon as `Take` returns it.
+
+Queued tasks were completed with a default `TaskCompletionSource`. A `ContinueWith` that asked for `ExecuteSynchronously` then called `GetResult` on the next queued call ran on the drain thread and could deadlock. Those tasks are now created with `TaskCreationOptions.RunContinuationsAsynchronously`.
+
+`BatchCommand` child dispatch used an `if` whose last branch was redo, so any other step value redid the child. Both switches now name `Do`, `Undo`, and `Redo`. An invalid asynchronous step throws `ArgumentOutOfRangeException` instead of redoing. The batch never produces that value. A test passes it so the switch is covered. Coverlet still reports one sequence point at the normal exit of that helper's `try`, the path where the invalid step does not throw. That path is not taken. Branch coverage of the assembly is 1. Line coverage is 596 of 597.
+
 ## Allocation change
 
 The before-fix profile, with `DOTNET_TieredCompilation=0`, measured 96 bytes for one steady-state synchronous execute plus undo and 3072 bytes for 32 of those pairs. With tiered compilation left on, the same probe measured 480 bytes and 15360 bytes. The 15360 byte figure is 32 times 480. The bytes were the per-call closures and delegates passed through the old `RunSync` helpers, plus one class object per history entry. The after-fix code calls the command methods directly and stores history entries as structs in `Stack<T>`. The same probe then measured 0 bytes for the 32-command history path. The BenchmarkDotNet tables below are the before-fix and after-fix comparison on one harness.
@@ -125,20 +139,20 @@ python3 scripts/coverage-summary.py --min-line-rate 0.99 --min-branch-rate 0.99 
 Result on 2026-11-10 (Asia/Singapore), SDK 10.0.403, both target frameworks. The test process printed:
 
 ```text
-Passed!  - Failed:     0, Passed:    95, Skipped:     0, Total:    95, Duration: 453 ms - UniversalCommandStack.Tests.dll (net8.0)
-Passed!  - Failed:     0, Passed:    95, Skipped:     0, Total:    95, Duration: 358 ms - UniversalCommandStack.Tests.dll (net10.0)
+Passed!  - Failed:     0, Passed:   100, Skipped:     0, Total:   100, Duration: 633 ms - UniversalCommandStack.Tests.dll (net8.0)
+Passed!  - Failed:     0, Passed:   100, Skipped:     0, Total:   100, Duration: 481 ms - UniversalCommandStack.Tests.dll (net10.0)
 ```
 
 Both Cobertura reports matched.
 
-- line-rate 1
-- lines-covered 542
-- lines-valid 542
+- line-rate 0.9983
+- lines-covered 596
+- lines-valid 597
 - branch-rate 1
-- branches-covered 186
-- branches-valid 186
+- branches-covered 188
+- branches-valid 188
 
-The coverage script printed no gaps. The floor checked by the command above is 0.99 lines and 0.99 branches. That is under the measured rate. The three `BatchCommand` branches that used to throw for an impossible child step or an asynchronous child reached through the synchronous path were removed. The public paths call `Do`, `Undo`, and `Redo` directly, and those paths are covered.
+The one uncovered line is the normal exit of the `try` in `BatchCommand.RejectInvalidStepForTests`. The invalid step always throws, so that exit is not taken. The floor checked by the command above is 0.99 lines and 0.99 branches. The script exited 0.
 
 ## Benchmarks
 
@@ -179,3 +193,12 @@ After-fix run, same harness, started 2026-11-09T18:14:09Z, finished 2026-11-09T1
 `History32ExecuteThenUndoAll` went from 15360 B before fix to 0 B after fix. `SyncExecuteUndo` went from 96 B to 0 B. `CompletedAsyncExecuteUndo` and `MixedBatchExecuteUndo` went from 384 B to 0 B. `SuspendingExecuteUndo` went from 1008 B to 651 B. The naive suspending baseline was 572 B before fix and 571 B after fix, so most of the remaining bytes are the real suspension. The naive rows are not a before-fix and after-fix pair. The naive code did not change. Its means differ between the two runs.
 
 Error in these tables is the half-width of the 99.9 percent confidence interval printed by BenchmarkDotNet. N is 12.
+
+The queue-drain fix does not run on these benchmark paths. The default stack does not queue. `BatchCommand` child dispatch did change from an `if` chain to a `switch`, so the batch row was measured again on the same harness. Before that switch, in the after-fix run above, `MixedBatchExecuteUndo` was 161.6 ns and 0 B, and the naive batch row was 153.7 ns and 0 B. After the switch, started 2026-11-09T18:52:51Z and finished 2026-11-09T18:55:36Z, load average 0.64, 0.41, 0.23 before the run and 2.97, 1.14, 0.52 after:
+
+| Method | Mean | Error | Allocated |
+| --- | --- | --- | --- |
+| NaiveMixedBatchExecuteUndo | 222.2 ns | 8.27 ns | 0 B |
+| MixedBatchExecuteUndo | 227.6 ns | 8.18 ns | 0 B |
+
+Both rows are 0 B before this fix and after this fix. The naive row moved with the library row, and the ratio stayed about 1.03. The higher means match the higher load on this run. The other library rows in this rerun also stayed at 0 B, except the suspending row, which was 653 B against a naive 569 B. The earlier suspending pair was 651 B and 571 B.

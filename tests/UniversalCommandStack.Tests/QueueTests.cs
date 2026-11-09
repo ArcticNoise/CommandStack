@@ -655,6 +655,186 @@ public sealed class QueueTests
         Assert.False(stack.IsBusy);
     }
 
+    [Fact(Timeout = 5000)]
+    public async Task A_posted_callback_does_not_run_the_next_command_before_do_returns()
+    {
+        var stack = QueuedStack();
+        var hold = Gate();
+        var releaseA = Gate();
+        var releaseB = Gate();
+        var current = 0;
+        var max = 0;
+        var overlap = new EntryBarrierContext();
+        var previous = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(null);
+        try
+        {
+            var pendingHold = stack.ExecuteAsync(new GateCommand(hold));
+            SynchronizationContext.SetSynchronizationContext(overlap);
+            var pendingA = stack.ExecuteAsync(new HoldingWork(releaseA, overlap, () => Enter(ref current, ref max), () => Leave(ref current)));
+            var pendingB = stack.ExecuteAsync(new HoldingWork(releaseB, overlap, () => Enter(ref current, ref max), () => Leave(ref current)));
+            SynchronizationContext.SetSynchronizationContext(null);
+
+            hold.SetResult(true);
+            await overlap.WaitForEntries(1);
+            Assert.Equal(1, Volatile.Read(ref current));
+            Assert.Equal(1, Volatile.Read(ref max));
+
+            releaseA.SetResult(true);
+            await overlap.WaitForEntries(2);
+            Assert.Equal(1, Volatile.Read(ref max));
+            releaseB.SetResult(true);
+            await pendingHold;
+            await pendingA;
+            await pendingB;
+            Assert.Equal(1, max);
+            Assert.Equal(0, current);
+            Assert.Equal(3, stack.UndoCount);
+            Assert.False(stack.IsBusy);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
+    [Fact(Timeout = 5000)]
+    public async Task A_null_context_completion_during_the_drain_does_not_drop_later_work()
+    {
+        var hops = 0;
+        CommandStack.SetScheduleOffContextForTests((callback, state) =>
+        {
+            Interlocked.Increment(ref hops);
+            callback(state);
+        });
+        var previous = SynchronizationContext.Current;
+        var inline = new InlinePostContext();
+        try
+        {
+            SynchronizationContext.SetSynchronizationContext(inline);
+            var stack = QueuedStack();
+            var hold = Gate();
+            var pendingHold = stack.ExecuteAsync(new GateCommand(hold));
+            SynchronizationContext.SetSynchronizationContext(null);
+            var first = new ContextEdit();
+            var second = new ContextEdit();
+            var pendingFirst = stack.ExecuteAsync(first);
+            var pendingSecond = stack.ExecuteAsync(second);
+
+            hold.SetResult(true);
+            await pendingHold;
+            await pendingFirst;
+            await pendingSecond;
+
+            Assert.Null(first.Context);
+            Assert.Null(second.Context);
+            Assert.Equal(2, hops);
+            Assert.Equal(3, stack.UndoCount);
+            Assert.False(stack.IsBusy);
+        }
+        finally
+        {
+            CommandStack.SetScheduleOffContextForTests(null);
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
+    [Fact(Timeout = 5000)]
+    public async Task A_synchronous_continuation_can_wait_for_the_next_queued_call()
+    {
+        var stack = QueuedStack();
+        var hold = Gate();
+        var pending = stack.ExecuteAsync(new GateCommand(hold));
+        var next = stack.ExecuteAsync(new InlineAsyncEdit(new Journal(), "next"));
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var continuation = pending.AsTask().ContinueWith(
+            task =>
+            {
+                try
+                {
+                    task.GetAwaiter().GetResult();
+                    next.AsTask().GetAwaiter().GetResult();
+                    done.TrySetResult(true);
+                }
+                catch (Exception exception)
+                {
+                    done.TrySetException(exception);
+                }
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+        hold.SetResult(true);
+        Assert.True(await done.Task);
+        Assert.False(stack.IsBusy);
+        Assert.Equal(2, stack.UndoCount);
+        GC.KeepAlive(continuation);
+    }
+
+    [Fact]
+    public void An_invalid_batch_step_does_not_redo_and_a_late_cancel_is_ignored()
+    {
+        BatchCommand.RejectInvalidStepForTests();
+        CommandStack.IgnoreLateCancelForTests();
+    }
+
+    [Fact]
+    public async Task A_completed_queued_command_can_be_collected_while_its_source_lives()
+    {
+        var stack = new CommandStack(new CommandStackOptions { MaximumHistory = 1, QueueWhenBusy = true });
+        var source = new CancellationTokenSource();
+        var weak = await QueueDroppedCommand(stack, source);
+
+        Collect();
+        Assert.False(weak.IsAlive);
+        GC.KeepAlive(source);
+        GC.KeepAlive(stack);
+    }
+
+    private static async Task<WeakReference> QueueDroppedCommand(CommandStack stack, CancellationTokenSource source)
+    {
+        var hold = Gate();
+        var pendingHold = stack.ExecuteAsync(new GateCommand(hold));
+        var dropped = new InlineAsyncEdit(new Journal(), "dropped");
+        var weak = new WeakReference(dropped);
+        var pendingDropped = stack.ExecuteAsync(dropped, source.Token);
+        var pendingKept = stack.ExecuteAsync(new InlineAsyncEdit(new Journal(), "kept"));
+        dropped = null;
+        hold.SetResult(true);
+        await pendingHold;
+        await pendingDropped;
+        await pendingKept;
+        return weak;
+    }
+
+    private static void Collect()
+    {
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+    }
+
+    private static void Enter(ref int current, ref int max)
+    {
+        var now = Interlocked.Increment(ref current);
+        int seen;
+        do
+        {
+            seen = Volatile.Read(ref max);
+            if (now <= seen)
+            {
+                return;
+            }
+        }
+        while (Interlocked.CompareExchange(ref max, now, seen) != seen);
+    }
+
+    private static void Leave(ref int current)
+    {
+        Interlocked.Decrement(ref current);
+    }
+
     private static ValueTask Start(CommandStack stack, IAsyncCommand command)
     {
         return stack.ExecuteAsync(command);
@@ -720,6 +900,145 @@ public sealed class QueueTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             return default;
+        }
+    }
+
+    private sealed class HoldingWork : IAsyncCommand
+    {
+        private readonly TaskCompletionSource<bool> _gate;
+        private readonly EntryBarrierContext _barrier;
+        private readonly Action _enter;
+        private readonly Action _leave;
+
+        public HoldingWork(TaskCompletionSource<bool> gate, EntryBarrierContext barrier, Action enter, Action leave)
+        {
+            _gate = gate;
+            _barrier = barrier;
+            _enter = enter;
+            _leave = leave;
+        }
+
+        public async ValueTask DoAsync(CancellationToken cancellationToken)
+        {
+            _enter();
+            _barrier.Entered();
+            try
+            {
+                await _gate.Task.WaitAsync(cancellationToken).ConfigureAwait(true);
+            }
+            finally
+            {
+                _leave();
+            }
+        }
+
+        public ValueTask UndoAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return default;
+        }
+
+        public ValueTask RedoAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return default;
+        }
+    }
+
+    private sealed class EntryBarrierContext : SynchronizationContext
+    {
+        private readonly object _lock = new();
+        private int _entered;
+        private TaskCompletionSource<int> _wait = NewWait();
+
+        public void Entered()
+        {
+            TaskCompletionSource<int> wait;
+            int count;
+            lock (_lock)
+            {
+                count = ++_entered;
+                wait = _wait;
+                _wait = NewWait();
+            }
+
+            wait.TrySetResult(count);
+        }
+
+        public async Task WaitForEntries(int count)
+        {
+            while (true)
+            {
+                Task<int> task;
+                lock (_lock)
+                {
+                    if (_entered >= count)
+                    {
+                        return;
+                    }
+
+                    task = _wait.Task;
+                }
+
+                var seen = await task;
+                if (seen >= count)
+                {
+                    return;
+                }
+            }
+        }
+
+        public override void Post(SendOrPostCallback callback, object? state)
+        {
+            int seen;
+            lock (_lock)
+            {
+                seen = _entered;
+            }
+
+            var finished = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    SetSynchronizationContext(this);
+                    callback(state);
+                }
+                finally
+                {
+                    finished.TrySetResult(true);
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "queued-post",
+            };
+            thread.Start();
+            WaitForEntryOrFinish(seen, finished.Task);
+        }
+
+        private void WaitForEntryOrFinish(int seen, Task finished)
+        {
+            while (true)
+            {
+                Task<int> enteredTask;
+                lock (_lock)
+                {
+                    if (_entered > seen || finished.IsCompleted)
+                    {
+                        return;
+                    }
+
+                    enteredTask = _wait.Task;
+                }
+
+                Task.WhenAny(enteredTask, finished).GetAwaiter().GetResult();
+            }
+        }
+
+        private static TaskCompletionSource<int> NewWait()
+        {
+            return new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
     }
 

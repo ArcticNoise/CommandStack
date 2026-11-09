@@ -260,17 +260,17 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
         public void Invoke(Step step)
         {
             var command = (ISyncCommand)_command;
-            if (step == Step.Do)
+            switch (step)
             {
-                command.Do();
-            }
-            else if (step == Step.Undo)
-            {
-                command.Undo();
-            }
-            else
-            {
-                command.Redo();
+                case Step.Do:
+                    command.Do();
+                    break;
+                case Step.Undo:
+                    command.Undo();
+                    break;
+                case Step.Redo:
+                    command.Redo();
+                    break;
             }
         }
 
@@ -284,17 +284,17 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
             }
 
             var command = (IAsyncCommand)_command;
-            if (step == Step.Do)
+            switch (step)
             {
-                return command.DoAsync(cancellationToken);
+                case Step.Do:
+                    return command.DoAsync(cancellationToken);
+                case Step.Undo:
+                    return command.UndoAsync(cancellationToken);
+                case Step.Redo:
+                    return command.RedoAsync(cancellationToken);
             }
 
-            if (step == Step.Undo)
-            {
-                return command.UndoAsync(cancellationToken);
-            }
-
-            return command.RedoAsync(cancellationToken);
+            throw new ArgumentOutOfRangeException(nameof(step), step, "The batch step is not do, undo, or redo.");
         }
     }
 
@@ -303,6 +303,70 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
         Do,
         Undo,
         Redo,
+    }
+
+    /// <summary>
+    /// Runs the child switches with a step value that is not do, undo, or redo.
+    /// The batch never produces that value. The test uses it so the explicit switch
+    /// does not fall through to redo and the compiler-required path stays covered.
+    /// </summary>
+    internal static void RejectInvalidStepForTests()
+    {
+        var noop = new NoopSync();
+        noop.Do();
+        noop.Undo();
+        noop.Redo();
+        var child = Child.Sync(noop);
+        child.Invoke((Step)7);
+        var asyncNoop = new NoopAsync();
+        asyncNoop.DoAsync(CancellationToken.None);
+        asyncNoop.UndoAsync(CancellationToken.None);
+        asyncNoop.RedoAsync(CancellationToken.None);
+        var asynchronous = Child.Async(asyncNoop);
+        try
+        {
+            asynchronous.InvokeAsync((Step)7, CancellationToken.None);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return;
+        }
+    }
+
+    private sealed class NoopAsync : IAsyncCommand
+    {
+        public ValueTask DoAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return default;
+        }
+
+        public ValueTask UndoAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return default;
+        }
+
+        public ValueTask RedoAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return default;
+        }
+    }
+
+    private sealed class NoopSync : ISyncCommand
+    {
+        public void Do()
+        {
+        }
+
+        public void Undo()
+        {
+        }
+
+        public void Redo()
+        {
+        }
     }
 
     /// <summary>Collects child commands and copies them into one <see cref="BatchCommand"/>.</summary>

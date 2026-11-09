@@ -13,4 +13,7 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IsPackable>true</IsPackable>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="UniversalCommandStack.Tests" />
+  </ItemGroup>
 </Project>
