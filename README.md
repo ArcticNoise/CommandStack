@@ -113,6 +113,60 @@ await stack.ExecuteAsync(new AsyncCounter(_ => { }), cts.Token);
 
 That call throws `OperationCanceledException`. `UndoCount` stays 0 and `IsBusy` returns to false.
 
+## Limit the undo history
+
+`MaximumHistory` is the number of undo entries kept after a successful execute. The default is unlimited. A value below 1 is rejected.
+
+When a successful execute would pass that maximum, the stack drops the oldest undo entries. It does not call `Undo` on them, so their changes stay in the model. Redo entries are not counted. A successful execute still clears the redo branch before the new entry is pushed and the undo list is trimmed. Undo and redo only move an entry between the two branches. The trim runs inside the gate, after the command succeeds and before `CommandExecuted`. There is no separate event. A failed execute does not trim and does not clear redo.
+
+```csharp
+var stack = new CommandStack(new CommandStackOptions { MaximumHistory = 2 });
+var value = 0;
+stack.Execute(new Counter(change => value += change));
+stack.Execute(new Counter(change => value += change));
+stack.Execute(new Counter(change => value += change));
+stack.Undo();
+stack.Undo();
+```
+
+After the two undos, `value` is 1. The oldest increment is still applied, and `UndoCount` is 0.
+
+## Wait instead of rejecting a busy call
+
+`QueueWhenBusy` is off by default, so a second call still throws `CommandStackBusyException`. Turn it on when asynchronous calls should wait for their turn:
+
+```csharp
+var stack = new CommandStack(new CommandStackOptions { QueueWhenBusy = true });
+```
+
+`ExecuteAsync`, `UndoAsync`, and `RedoAsync` join a FIFO queue when the stack is busy. They run only after the current operation has finished, including its history update and `CommandExecuted`. Nothing runs between the children of a batch. Synchronous `Execute`, `Undo`, `Redo`, and `Clear` still throw `CommandStackBusyException` while the stack is busy, because waiting would block the caller. When the stack is idle, a synchronous call still runs inline before it returns.
+
+A queued call records the `SynchronizationContext` that was current when it was queued. The stack starts that call on the same context. If the caller had no context, the stack does not install one. If the thread that finishes the previous operation has a different context, the stack queues the start on the thread pool instead of running it there. The library does not call `Task.Run` and does not block.
+
+Cancel the token passed to a queued call before that call starts and the returned task throws `OperationCanceledException`. The command does not run, and later queued calls still run. A token that is already cancelled throws before the call is queued. A failure faults only that call. Later queued calls still run, and the history rules for the failed call are unchanged.
+
+```csharp
+var stack = new CommandStack(new CommandStackOptions { QueueWhenBusy = true });
+var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+var value = 0;
+var pending = stack.ExecuteAsync(new WaitingCommand(gate));
+var queued = stack.ExecuteAsync(new AsyncCounter(change => value += change));
+try
+{
+    stack.Execute(new Counter(_ => { }));
+    throw new InvalidOperationException("A busy queueing stack accepted a synchronous command.");
+}
+catch (CommandStackBusyException)
+{
+}
+
+gate.SetResult(true);
+await pending;
+await queued;
+```
+
+`queued` does not run until `pending` finishes. After both complete, `value` is 1 and `UndoCount` is 2. The synchronous `Execute` throws while `pending` is incomplete.
+
 A successful execute drops the redo branch.
 
 ```csharp
@@ -133,14 +187,14 @@ Use the .NET 10 SDK. `global.json` rolls forward to the latest 10.x SDK installe
 
 ```bash
 dotnet test UniversalCommandStack.sln -c Release --settings coverlet.runsettings --collect:"XPlat Code Coverage" --results-directory coverage
-python3 scripts/coverage-summary.py --min-line-rate 0.98 --min-branch-rate 0.95 coverage
+python3 scripts/coverage-summary.py --min-line-rate 0.99 --min-branch-rate 0.99 coverage
 dotnet run -c Release --project benchmarks/UniversalCommandStack.Benchmarks
 ```
 
-`dotnet test` runs the `net8.0` and `net10.0` test assemblies. Coverage is collected for the `UniversalCommandStack` assembly. CI uploads those Cobertura reports and fails the job when a report is below the floor in `.github/workflows/ci.yml`. That floor is under the measured rate. It is not a claim that every line is covered. The benchmark project is a BenchmarkDotNet `ShortRun` with a memory diagnoser. CI builds it and does not run it.
+`dotnet test` runs the `net8.0` and `net10.0` test assemblies. Coverage is collected for the `UniversalCommandStack` assembly. `scripts/coverage-summary.py` prints both reports and exits nonzero when a report is below the floor. The floor is 0.99 lines and 0.99 branches. The measured rate on 2026-11-10 (Asia/Singapore) was 0.9983 lines and 1.0 branches. The floor is not a claim that every future edit will stay at 1.0. Run the tests and the coverage check locally before opening a pull request. This repository has no GitHub Actions workflow. The benchmark project is a bounded BenchmarkDotNet throughput job, with a fixed warmup and iteration count, a memory diagnoser, and a naive stack beside the library. Run it on a private machine.
 
 ## Limits
 
-The library has no command merging, no branching history beyond dropping redo, and no queue of waiting callers. It does not move work to a background thread and it does not wait synchronously for an asynchronous command.
+The library does not merge or coalesce commands. That is out of scope: the stack is a general-purpose undo and redo history, and merging would depend on the caller's domain. It has no branching history beyond dropping redo. Queueing is off unless `QueueWhenBusy` is set. It does not call `Task.Run`, and a synchronous method does not wait for an asynchronous command.
 
 Agents that call this library from another project should read `.cursor/skills/universal-command-stack/SKILL.md`. Repository notes for maintainers are in `NOTES.md`. `AGENTS.md` maps the repository.

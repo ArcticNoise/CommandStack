@@ -80,6 +80,25 @@ public sealed class CommandStackException : InvalidOperationException
     public CommandStackExceptionKind Kind { get; }
 }
 
+/// <summary>
+/// Construction options for <see cref="CommandStack"/>.
+/// The default value keeps every undo entry and rejects a call that arrives while an operation is running.
+/// </summary>
+public readonly struct CommandStackOptions
+{
+    /// <summary>
+    /// Maximum number of undo entries retained after a successful execute.
+    /// Null keeps every undo entry. A value below 1 is rejected.
+    /// </summary>
+    public int? MaximumHistory { get; init; }
+
+    /// <summary>
+    /// When true, asynchronous calls that arrive while the stack is busy wait in FIFO order.
+    /// Synchronous calls still throw <see cref="CommandStackBusyException"/> when the stack is busy.
+    /// </summary>
+    public bool QueueWhenBusy { get; init; }
+}
+
 /// <summary>Another stack operation is already running.</summary>
 public sealed class CommandStackBusyException : InvalidOperationException
 {

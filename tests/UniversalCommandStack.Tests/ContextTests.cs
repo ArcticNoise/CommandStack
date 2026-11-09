@@ -233,6 +233,64 @@ public sealed class ContextTests
         }
     }
 
+    [Fact(Timeout = 5000)]
+    public async Task Sync_child_after_a_real_suspension_runs_on_the_message_loop_thread()
+    {
+        using var loop = new MessageLoop();
+        var previous = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(null);
+        try
+        {
+            CommandStack? stack = null;
+            ValueTask pending = default;
+            var childThread = -1;
+            SynchronizationContext? childContext = null;
+            var executedThread = -1;
+            var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var childRan = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            loop.Post(_ =>
+            {
+                stack = new CommandStack();
+                stack.CommandExecuted += (_, _) => executedThread = Environment.CurrentManagedThreadId;
+                var batch = new BatchCommand.Builder()
+                    .AddAsync(new Hold(gate))
+                    .AddSync(new LoopMark(thread =>
+                    {
+                        childThread = thread;
+                        childContext = SynchronizationContext.Current;
+                        childRan.TrySetResult(true);
+                    }))
+                    .Build();
+                pending = stack.ExecuteAsync(batch);
+                started.TrySetResult(true);
+            }, null);
+
+            await started.Task;
+            Assert.False(pending.IsCompleted);
+            Assert.True(stack!.IsBusy);
+            Assert.NotEqual(loop.ThreadId, Environment.CurrentManagedThreadId);
+            Assert.Equal(-1, childThread);
+            var postsBeforeRelease = loop.Posts;
+
+            gate.SetResult(true);
+
+            await childRan.Task;
+            await pending;
+            Assert.Equal(loop.ThreadId, childThread);
+            Assert.Same(loop, childContext);
+            Assert.Equal(loop.ThreadId, executedThread);
+            Assert.True(loop.Posts > postsBeforeRelease);
+            Assert.Equal(1, stack.UndoCount);
+            Assert.False(stack.IsBusy);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
     private static TaskCompletionSource<bool> NewGate()
     {
         return new TaskCompletionSource<bool>();
@@ -349,6 +407,29 @@ public sealed class ContextTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             return default;
+        }
+    }
+
+    private sealed class LoopMark : ISyncCommand
+    {
+        private readonly Action<int> _record;
+
+        public LoopMark(Action<int> record)
+        {
+            _record = record;
+        }
+
+        public void Do()
+        {
+            _record(Environment.CurrentManagedThreadId);
+        }
+
+        public void Undo()
+        {
+        }
+
+        public void Redo()
+        {
         }
     }
 

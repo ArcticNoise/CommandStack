@@ -259,26 +259,21 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
 
         public void Invoke(Step step)
         {
-            if (Asynchronous)
-            {
-                throw new InvalidOperationException("An asynchronous child has no synchronous method.");
-            }
-
             var command = (ISyncCommand)_command;
             switch (step)
             {
                 case Step.Do:
                     command.Do();
-                    break;
+                    return;
                 case Step.Undo:
                     command.Undo();
-                    break;
+                    return;
                 case Step.Redo:
                     command.Redo();
-                    break;
-                default:
-                    throw new ArgumentOutOfRangeException(nameof(step));
+                    return;
             }
+
+            throw new ArgumentOutOfRangeException(nameof(step), step, "The batch step is not do, undo, or redo.");
         }
 
         public ValueTask InvokeAsync(Step step, CancellationToken cancellationToken)
@@ -291,13 +286,17 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
             }
 
             var command = (IAsyncCommand)_command;
-            return step switch
+            switch (step)
             {
-                Step.Do => command.DoAsync(cancellationToken),
-                Step.Undo => command.UndoAsync(cancellationToken),
-                Step.Redo => command.RedoAsync(cancellationToken),
-                _ => throw new ArgumentOutOfRangeException(nameof(step)),
-            };
+                case Step.Do:
+                    return command.DoAsync(cancellationToken);
+                case Step.Undo:
+                    return command.UndoAsync(cancellationToken);
+                case Step.Redo:
+                    return command.RedoAsync(cancellationToken);
+            }
+
+            throw new ArgumentOutOfRangeException(nameof(step), step, "The batch step is not do, undo, or redo.");
         }
     }
 
@@ -306,6 +305,18 @@ public sealed class BatchCommand : ISyncCommand, IAsyncCommand
         Do,
         Undo,
         Redo,
+    }
+
+    /// <summary>Calls the synchronous child switch. Tests use a step value the batch itself never produces.</summary>
+    internal static void InvokeSyncStepForTests(ISyncCommand command, int step)
+    {
+        Child.Sync(command).Invoke((Step)step);
+    }
+
+    /// <summary>Calls the asynchronous child switch. Tests use a step value the batch itself never produces.</summary>
+    internal static void InvokeAsyncStepForTests(IAsyncCommand command, int step)
+    {
+        Child.Async(command).InvokeAsync((Step)step, CancellationToken.None);
     }
 
     /// <summary>Collects child commands and copies them into one <see cref="BatchCommand"/>.</summary>
