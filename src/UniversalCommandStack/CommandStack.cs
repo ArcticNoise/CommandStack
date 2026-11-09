@@ -4,11 +4,12 @@ namespace UniversalCommandStack;
 
 /// <summary>
 /// Undo and redo history for synchronous and asynchronous commands.
-/// A successful call records one history entry. Undo walks backward. Redo walks forward.
-/// A successful execute drops the redo branch.
-/// By default, a call made while an operation is in progress throws <see cref="CommandStackBusyException"/>.
-/// <see cref="CommandStackOptions.QueueWhenBusy"/> waits for asynchronous calls instead.
-/// The stack does not run commands on a worker and does not block on an incomplete task.
+/// One operation holds the gate. A successful execute stores one undo entry and clears the redo branch.
+/// When <see cref="MaximumHistory"/> has a value, that execute then drops the oldest undo entries above the limit and does not undo them.
+/// Undo moves the newest undo entry to the redo stack after the command returns. Redo moves it back after the command returns.
+/// By default, a second call throws <see cref="CommandStackBusyException"/> and is not queued.
+/// <see cref="QueueWhenBusy"/> makes <see cref="ExecuteAsync"/>, <see cref="UndoAsync"/>, and <see cref="RedoAsync"/> wait in FIFO order.
+/// Synchronous calls are never queued. The stack does not call <c>Task.Run</c> and does not block on an incomplete task.
 /// </summary>
 public sealed partial class CommandStack
 {
@@ -26,7 +27,12 @@ public sealed partial class CommandStack
     {
     }
 
-    /// <summary>Creates a stack from <paramref name="options"/>.</summary>
+    /// <summary>
+    /// Creates a stack from <paramref name="options"/>.
+    /// The default value matches <see cref="CommandStack()"/>.
+    /// </summary>
+    /// <param name="options">Undo limit and busy behavior.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><see cref="CommandStackOptions.MaximumHistory"/> is below 1. The parameter name is <c>MaximumHistory</c>.</exception>
     public CommandStack(CommandStackOptions options)
     {
         if (options.MaximumHistory is int maximum)
@@ -41,37 +47,66 @@ public sealed partial class CommandStack
         }
     }
 
-    /// <summary>Raised after the stack accepts a call and before the command method runs.</summary>
+    /// <summary>
+    /// Raised on the thread running the operation, after the call is accepted and before the command method runs.
+    /// Handlers are a synchronous multicast delegate and run in subscription order. <see cref="IsBusy"/> is true.
+    /// An exception skips the command and later handlers, and history stays unchanged.
+    /// <see cref="Undo"/> and <see cref="Redo"/> raise this only after the newest entry exists and was recorded by <see cref="Execute"/>.
+    /// A synchronous call back into this stack throws <see cref="CommandStackBusyException"/>.
+    /// With <see cref="QueueWhenBusy"/>, an asynchronous call back into this stack is queued and starts after this operation finishes.
+    /// </summary>
     public event EventHandler<CommandEventArgs>? CommandExecuting;
 
-    /// <summary>Raised after the command method succeeds and the history entry has been updated.</summary>
+    /// <summary>
+    /// Raised on the thread running the operation, after the command method returns and the history update is visible.
+    /// Execute has already cleared redo, pushed one undo entry, and applied <see cref="MaximumHistory"/>.
+    /// Undo has already moved the entry to the redo stack. Redo has already moved it back.
+    /// Handlers run in subscription order while <see cref="IsBusy"/> is true. <see cref="UndoCount"/> and <see cref="RedoCount"/> include the update.
+    /// An exception leaves that update in place, and later handlers do not run.
+    /// Queued asynchronous calls start after the handlers return. A synchronous call from a handler throws <see cref="CommandStackBusyException"/>.
+    /// </summary>
     public event EventHandler<CommandEventArgs>? CommandExecuted;
 
-    /// <summary>True when at least one command can be undone.</summary>
+    /// <summary>True when <see cref="UndoCount"/> is greater than zero. The read does not take the gate and stays true while <see cref="IsBusy"/> is true.</summary>
     public bool CanUndo => Volatile.Read(ref _undoCount) > 0;
 
-    /// <summary>True when at least one command can be redone.</summary>
+    /// <summary>True when <see cref="RedoCount"/> is greater than zero. The read does not take the gate and stays true while <see cref="IsBusy"/> is true.</summary>
     public bool CanRedo => Volatile.Read(ref _redoCount) > 0;
 
-    /// <summary>True while a stack operation is inside the gate, including a queued operation that has not finished.</summary>
+    /// <summary>
+    /// True while an operation holds the gate, including a queued operation that has started and has not finished.
+    /// The flag stays true until the queue is empty. Reading it does not take the gate.
+    /// </summary>
     public bool IsBusy => Volatile.Read(ref _gate) != 0;
 
-    /// <summary>Number of commands that can be undone.</summary>
+    /// <summary>Number of commands that can be undone. The read does not take the gate. <see cref="CommandExecuted"/> sees the count after trimming.</summary>
     public int UndoCount => Volatile.Read(ref _undoCount);
 
-    /// <summary>Number of commands that can be redone.</summary>
+    /// <summary>Number of commands that can be redone. The read does not take the gate. Redo entries are not limited by <see cref="MaximumHistory"/>.</summary>
     public int RedoCount => Volatile.Read(ref _redoCount);
 
     /// <summary>
-    /// Maximum undo entries retained after a successful execute.
-    /// Null when history is unlimited.
+    /// Undo entries kept after a successful execute, or null when every undo entry is kept.
+    /// The redo stack is not counted. Undo and redo do not drop entries.
     /// </summary>
     public int? MaximumHistory => _maximumHistory;
 
-    /// <summary>True when asynchronous calls wait instead of throwing <see cref="CommandStackBusyException"/>.</summary>
+    /// <summary>
+    /// True when this stack was constructed with <see cref="CommandStackOptions.QueueWhenBusy"/>.
+    /// Asynchronous calls then wait in FIFO order. <see cref="Execute"/>, <see cref="Undo"/>, <see cref="Redo"/>, and <see cref="Clear"/> still throw while the gate is held.
+    /// </summary>
     public bool QueueWhenBusy => _queue is not null;
 
-    /// <summary>Runs a synchronous command inline and records it when <see cref="ISyncCommand.Do"/> returns.</summary>
+    /// <summary>
+    /// Runs <see cref="ISyncCommand.Do"/> on the calling thread and returns after that call and both command events have finished.
+    /// <see cref="CommandExecuting"/> runs first. On success the redo branch is cleared, one undo entry is stored, <see cref="MaximumHistory"/> drops the oldest extra undo entries without calling <see cref="ISyncCommand.Undo"/>, and <see cref="CommandExecuted"/> runs.
+    /// An exception from the command or from <see cref="CommandExecuting"/> leaves both stacks unchanged. An exception from <see cref="CommandExecuted"/> leaves the new undo entry in place.
+    /// This call is never queued. When it finishes, queued asynchronous calls whose captured <see cref="SynchronizationContext"/> is the current one start before this method returns.
+    /// A queued call that then suspends leaves <see cref="IsBusy"/> true after this method returns.
+    /// </summary>
+    /// <param name="command">Command to apply and store.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="command"/> is null. The gate is not taken.</exception>
+    /// <exception cref="CommandStackBusyException">The gate is already held, including when <see cref="QueueWhenBusy"/> is true.</exception>
     public void Execute(ISyncCommand command)
     {
         ArgumentNullException.ThrowIfNull(command);
@@ -90,12 +125,21 @@ public sealed partial class CommandStack
     }
 
     /// <summary>
-    /// Runs an asynchronous command. A completed <see cref="ValueTask"/> finishes inline.
-    /// An incomplete task keeps the gate until it finishes.
-    /// After that suspension, work resumes on the caller <see cref="SynchronizationContext"/> when one was current.
-    /// The stack does not install a context when the caller has none.
-    /// When <see cref="QueueWhenBusy"/> is set and the stack is busy, the call waits in FIFO order.
+    /// Runs <see cref="IAsyncCommand.DoAsync"/> and records the command when that task completes successfully.
+    /// A completed task finishes on the calling thread, and a failure from it is thrown by this method before it returns.
+    /// An incomplete task keeps the gate until it finishes. The continuation resumes on the caller <see cref="SynchronizationContext"/> when one was current, including the history update and <see cref="CommandExecuted"/>. The stack does not install a context.
+    /// When <see cref="QueueWhenBusy"/> is true and the gate is held, the call is appended in FIFO order and this method returns an incomplete <see cref="ValueTask"/>.
+    /// The queued call captures the current context and starts on it after earlier work, including that work's <see cref="CommandExecuted"/> handlers. It sees the history those earlier calls left.
+    /// A captured null context stays null. If the thread that finishes the previous operation has a different context, the stack starts the call with <c>ThreadPool.UnsafeQueueUserWorkItem</c>.
+    /// If that post throws, this call's task faults with that exception and later queued calls still run.
+    /// Cancelling a queued call before it starts completes its task with <see cref="OperationCanceledException"/> and does not run the command.
     /// </summary>
+    /// <param name="command">Command to apply and store.</param>
+    /// <param name="cancellationToken">Forwarded to <see cref="IAsyncCommand.DoAsync"/>. Checked before the gate is taken or the call is queued.</param>
+    /// <returns>A completed task when the command finished inline. An incomplete task when the command suspended or the call is waiting in the queue.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="command"/> is null. The gate is not taken.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is already cancelled. The call is not queued and history does not change.</exception>
+    /// <exception cref="CommandStackBusyException">The gate is held and <see cref="QueueWhenBusy"/> is false.</exception>
     public ValueTask ExecuteAsync(IAsyncCommand command, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(command);
@@ -109,7 +153,20 @@ public sealed partial class CommandStack
         return _queue.RunOrEnqueue(this, PendingKind.Execute, command, cancellationToken);
     }
 
-    /// <summary>Undoes the latest synchronous command inline.</summary>
+    /// <summary>
+    /// Undoes the newest synchronous undo entry on the calling thread.
+    /// <see cref="CommandExecuting"/> runs after the entry is accepted and before <see cref="ISyncCommand.Undo"/>.
+    /// The entry moves to the redo stack only after that method returns, and <see cref="CommandExecuted"/> runs after the move.
+    /// An exception from the command or from <see cref="CommandExecuting"/> leaves the entry on the undo stack.
+    /// An exception from <see cref="CommandExecuted"/> leaves it on the redo stack.
+    /// This call is never queued and does not trim history.
+    /// </summary>
+    /// <exception cref="CommandStackBusyException">The gate is already held, including when <see cref="QueueWhenBusy"/> is true.</exception>
+    /// <exception cref="CommandStackException">
+    /// <see cref="CommandStackExceptionKind.NothingToUndo"/> when the undo stack is empty.
+    /// <see cref="CommandStackExceptionKind.SynchronousOperationRequiresAsync"/> when the newest entry was recorded by <see cref="ExecuteAsync"/>.
+    /// Both are thrown before <see cref="CommandExecuting"/>.
+    /// </exception>
     public void Undo()
     {
         Enter();
@@ -134,9 +191,17 @@ public sealed partial class CommandStack
     }
 
     /// <summary>
-    /// Undoes the latest command. A synchronous entry runs inline.
-    /// When <see cref="QueueWhenBusy"/> is set and the stack is busy, the call waits in FIFO order.
+    /// Undoes the newest undo entry.
+    /// A synchronous entry runs on the calling thread after <see cref="CommandExecuting"/> and after a second cancellation check.
+    /// An asynchronous entry receives <paramref name="cancellationToken"/>. Resumption follows <see cref="ExecuteAsync"/>.
+    /// The entry moves to the redo stack only after the undo task completes successfully.
+    /// When <see cref="QueueWhenBusy"/> is true and the gate is held, the call waits in FIFO order and observes the history left by the calls ahead of it.
     /// </summary>
+    /// <param name="cancellationToken">Checked before the gate is taken or the call is queued, and again before a synchronous entry is undone. Forwarded to an asynchronous entry.</param>
+    /// <returns>A completed task when the undo finished inline. An incomplete task when the command suspended or the call is waiting in the queue.</returns>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is already cancelled. The call is not queued and the entry stays on the undo stack.</exception>
+    /// <exception cref="CommandStackBusyException">The gate is held and <see cref="QueueWhenBusy"/> is false.</exception>
+    /// <exception cref="CommandStackException"><see cref="CommandStackExceptionKind.NothingToUndo"/> when the undo stack is empty at the moment this call starts running. Thrown before <see cref="CommandExecuting"/>.</exception>
     public ValueTask UndoAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -149,7 +214,20 @@ public sealed partial class CommandStack
         return _queue.RunOrEnqueue(this, PendingKind.Undo, command: null, cancellationToken);
     }
 
-    /// <summary>Redoes the latest undone synchronous command inline.</summary>
+    /// <summary>
+    /// Redoes the newest synchronous redo entry on the calling thread.
+    /// <see cref="CommandExecuting"/> runs after the entry is accepted and before <see cref="ISyncCommand.Redo"/>.
+    /// The entry moves to the undo stack only after that method returns, and <see cref="CommandExecuted"/> runs after the move.
+    /// An exception from the command or from <see cref="CommandExecuting"/> leaves the entry on the redo stack.
+    /// An exception from <see cref="CommandExecuted"/> leaves it on the undo stack.
+    /// This call is never queued and does not trim history.
+    /// </summary>
+    /// <exception cref="CommandStackBusyException">The gate is already held, including when <see cref="QueueWhenBusy"/> is true.</exception>
+    /// <exception cref="CommandStackException">
+    /// <see cref="CommandStackExceptionKind.NothingToRedo"/> when the redo stack is empty.
+    /// <see cref="CommandStackExceptionKind.SynchronousOperationRequiresAsync"/> when the newest entry was recorded by <see cref="ExecuteAsync"/>.
+    /// Both are thrown before <see cref="CommandExecuting"/>.
+    /// </exception>
     public void Redo()
     {
         Enter();
@@ -174,9 +252,18 @@ public sealed partial class CommandStack
     }
 
     /// <summary>
-    /// Redoes the latest undone command. A synchronous entry runs inline.
-    /// When <see cref="QueueWhenBusy"/> is set and the stack is busy, the call waits in FIFO order.
+    /// Redoes the newest redo entry.
+    /// A synchronous entry runs on the calling thread after <see cref="CommandExecuting"/> and after a second cancellation check.
+    /// An asynchronous entry receives <paramref name="cancellationToken"/>. Resumption follows <see cref="ExecuteAsync"/>.
+    /// The entry moves to the undo stack only after the redo task completes successfully.
+    /// When <see cref="QueueWhenBusy"/> is true and the gate is held, the call waits in FIFO order and observes the history left by the calls ahead of it.
+    /// A queued redo whose branch an earlier execute cleared fails with <see cref="CommandStackExceptionKind.NothingToRedo"/>.
     /// </summary>
+    /// <param name="cancellationToken">Checked before the gate is taken or the call is queued, and again before a synchronous entry is redone. Forwarded to an asynchronous entry.</param>
+    /// <returns>A completed task when the redo finished inline. An incomplete task when the command suspended or the call is waiting in the queue.</returns>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> is already cancelled. The call is not queued and the entry stays on the redo stack.</exception>
+    /// <exception cref="CommandStackBusyException">The gate is held and <see cref="QueueWhenBusy"/> is false.</exception>
+    /// <exception cref="CommandStackException"><see cref="CommandStackExceptionKind.NothingToRedo"/> when the redo stack is empty at the moment this call starts running. Thrown before <see cref="CommandExecuting"/>.</exception>
     public ValueTask RedoAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -189,7 +276,11 @@ public sealed partial class CommandStack
         return _queue.RunOrEnqueue(this, PendingKind.Redo, command: null, cancellationToken);
     }
 
-    /// <summary>Drops undo and redo history. Throws when the stack is busy. This call is never queued.</summary>
+    /// <summary>
+    /// Drops every undo entry and every redo entry. Does not call undo or redo on them and raises no command events.
+    /// This call is never queued.
+    /// </summary>
+    /// <exception cref="CommandStackBusyException">The gate is already held, including when <see cref="QueueWhenBusy"/> is true.</exception>
     public void Clear()
     {
         Enter();

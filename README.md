@@ -191,7 +191,7 @@ python3 scripts/coverage-summary.py --min-line-rate 0.99 --min-branch-rate 0.99 
 dotnet run -c Release --project benchmarks/UniversalCommandStack.Benchmarks
 ```
 
-`dotnet test` runs the `net8.0` and `net10.0` test assemblies. Coverage is collected for the `UniversalCommandStack` assembly. `scripts/coverage-summary.py` prints both reports and exits nonzero when a report is below the floor. The floor is 0.99 lines and 0.99 branches. The measured rate on 2026-11-10 (Asia/Singapore) was 0.9983 lines and 1.0 branches. The floor is not a claim that every future edit will stay at 1.0. Run the tests and the coverage check locally before opening a pull request. This repository has no GitHub Actions workflow. The benchmark project is a bounded BenchmarkDotNet throughput job, with a fixed warmup and iteration count, a memory diagnoser, and a naive stack beside the library. Run it on a private machine.
+`dotnet test` runs the `net8.0` and `net10.0` test assemblies. Coverage is collected for the `UniversalCommandStack` assembly. `scripts/coverage-summary.py` prints both reports and exits nonzero when a report is below the floor. The floor is 0.99 lines and 0.99 branches. The measured rate on 2026-11-10 (Asia/Singapore) was 0.9965 lines (586 of 588) and 1.0 branches (188 of 188). The floor is not a claim that every future edit will stay at 1.0. Run the tests and the coverage check locally before opening a pull request. This repository has no GitHub Actions workflow. The benchmark project is a bounded BenchmarkDotNet throughput job, with a fixed warmup and iteration count, a memory diagnoser, and a naive stack beside the library. Run it on a private machine.
 
 ## Limits
 

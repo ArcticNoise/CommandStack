@@ -2,6 +2,43 @@
 
 Date: 2026-11-10 (Asia/Singapore).
 
+## Documentation
+
+Every public member in `src/UniversalCommandStack` has an XML comment. The comments describe behavior a caller can observe: the caller `SynchronizationContext`, busy rejection and `QueueWhenBusy`, the order of `CommandExecuting` and `CommandExecuted`, clearing redo, `MaximumHistory` trimming, batch order and compensation, cancellation, and the exceptions the library throws. `<GenerateDocumentationFile>` was already true. `CS1591` is now an error for the library project. `dotnet build UniversalCommandStack.sln -c Release` reported 0 warnings. The installed SDKs were 8.0.427 and 10.0.403. The build used SDK 10.0.403.
+
+`.cursor/skills/universal-command-stack/SKILL.md` now shows how to implement a synchronous command and an asynchronous command, the execute, undo, and redo calls and their asynchronous forms, events, a mixed `BatchCommand`, `MaximumHistory`, `QueueWhenBusy` compared with `CommandStackBusyException`, `SynchronizationContext`, cancellation, failure and compensation, and common mistakes. Each fenced C# example was extracted into a scratch project outside this repository, built for `net8.0` and `net10.0` with warnings as errors and implicit usings disabled, and executed on both target frameworks. Both runs printed `skill examples ran`. The scratch project was not committed.
+
+`README.md` already described `MaximumHistory` and `QueueWhenBusy`. Its recorded line rate was updated to the measurement below.
+
+Command:
+
+```bash
+dotnet test UniversalCommandStack.sln -c Release --settings coverlet.runsettings --collect:"XPlat Code Coverage" --results-directory coverage
+python3 scripts/coverage-summary.py --min-line-rate 0.99 --min-branch-rate 0.99 coverage
+```
+
+Result on 2026-11-10 (Asia/Singapore), SDK 10.0.403, both target frameworks:
+
+```text
+Passed!  - Failed:     0, Passed:   102, Skipped:     0, Total:   102, Duration: 662 ms - UniversalCommandStack.Tests.dll (net8.0)
+Passed!  - Failed:     0, Passed:   102, Skipped:     0, Total:   102, Duration: 599 ms - UniversalCommandStack.Tests.dll (net10.0)
+```
+
+Both Cobertura reports matched.
+
+- line-rate 0.9965
+- lines-covered 586
+- lines-valid 588
+- branch-rate 1
+- branches-covered 188
+- branches-valid 188
+
+The two uncovered lines are the normal exits of `InvokeSyncStepForTests` and `InvokeAsyncStepForTests`. Both calls throw, so those exits are not taken. The coverage script exited 0. The floor is 0.99 lines and 0.99 branches.
+
+## Earlier notes
+
+Date: 2026-11-10 (Asia/Singapore).
+
 ## Status
 
 The library is implemented. Release tests pass for `net8.0` and `net10.0`. A package was not published. The GitHub repository stayed `https://github.com/ArcticNoise/CommandStack` and its settings were not changed. The GitHub Actions workflow was removed. Tests and the coverage floor are run locally.

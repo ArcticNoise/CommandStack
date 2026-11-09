@@ -11,6 +11,7 @@
     <RepositoryUrl>https://github.com/ArcticNoise/CommandStack</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <WarningsAsErrors>$(WarningsAsErrors);CS1591</WarningsAsErrors>
     <IsPackable>true</IsPackable>
   </PropertyGroup>
   <ItemGroup>
