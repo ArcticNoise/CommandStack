@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <RootNamespace>UniversalCommandStack</RootNamespace>
+    <AssemblyName>UniversalCommandStack</AssemblyName>
+    <Description>Synchronous and asynchronous undo/redo command stack.</Description>
+    <Version>0.1.0</Version>
+    <Authors>ArcticNoise</Authors>
+    <PackageId>UniversalCommandStack</PackageId>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/ArcticNoise/CommandStack</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
+  </PropertyGroup>
+</Project>
